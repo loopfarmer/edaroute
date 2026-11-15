@@ -1,0 +1,238 @@
+"""Refine a placed KiCad board by local moves, each kept only if edaloop's placement critic scores it better.
+
+The critic's findings are about exact pad geometry: an RF hop's path round other pads, an IC pin's escape, the order of
+a row of capacitors. Global placement works at a coarser scale, and legalization moves parts further than that, so its
+terms for them didn't help (docs/kicad-export.md). Here the critic itself judges every move, on the board as KiCad has it.
+
+A pass takes the parts the critic's findings name, most costly first. For each it tries:
+- nudges of 0.25, 0.5, 1 and 2 mm along each axis;
+- quarter, half and three-quarter turns about the part's centre;
+- swaps with nearby parts of the same footprint.
+A move is legal when the part's courtyard box stays inside the board outline and overlaps no other part's on its side,
+or no more of them than it did before. The legal moves are scored in parallel, and the best is kept if it lowers the
+critic's cost. Passes repeat until one keeps nothing, or the time budget runs out.
+
+Needs edaloop (its placement critic, `edaloop.placement`) importable.
+"""
+from __future__ import annotations
+
+import math
+import multiprocessing as mp
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import importer, kicad
+
+NUDGES = [(s * d, 0) for d in (0.25, 0.5, 1.0, 2.0) for s in (1, -1)] + [(0, s * d) for d in (0.25, 0.5, 1.0, 2.0) for s in (1, -1)]
+SWAP_RADIUS_MM = 6.0
+SEARCH_CAP = 2_000_000          # cells one RF path search may expand before it counts as blocked
+
+
+@dataclass
+class State:
+    """Each moved part's outline centre (mm, y down) and quarter turns from the board's own placement."""
+    moves: dict[str, tuple[float, float, int]] = field(default_factory=dict)
+
+
+# ------------------------------------------------------------------------------------------------ the critic, in a worker
+
+_W: dict = {}
+
+
+def _cap_search():
+    """Cap the critic's RF path search. A hop with no path otherwise searches its whole window three times over in
+    Python, which on a bad placement takes hours; one that hits the cap counts as blocked, as it most likely is."""
+    import heapq
+    import types
+
+    from edaloop import placement
+    if getattr(placement, "_edaroute_capped", False):
+        return
+    count = [0]
+
+    class Cap(Exception):
+        pass
+
+    def pop(h):
+        count[0] += 1
+        if count[0] > SEARCH_CAP:
+            raise Cap
+        return heapq.heappop(h)
+    placement.heapq = types.SimpleNamespace(heappush=heapq.heappush, heappop=pop, heapify=heapq.heapify)
+    path = placement._Grid.path
+
+    def capped(self, *a, **k):
+        count[0] = 0
+        try:
+            return path(self, *a, **k)
+        except Cap:
+            return None
+    placement._Grid.path = capped
+    placement._edaroute_capped = True
+
+
+def _init(board_path: str, chains_path: str):
+    from edaloop.scripts.kicad_pcb import Board, load_chains
+    _cap_search()
+    board = Board(board_path)
+    _W["board"] = board
+    _W["home"] = {id(p): (p.x, p.y, p.ang) for p in board.pads}
+    _W["by_ref"] = {}
+    for p in board.pads:
+        _W["by_ref"].setdefault(p.ref, []).append(p)
+    _W["chains"] = load_chains(chains_path)
+    _W["centre"] = {part.ref: _centre(part) for part in kicad.read(board_path).parts}
+
+
+def _centre(part) -> tuple[float, float]:
+    x0, y0, x1, y1 = part.box()
+    return (x0 + x1) / 2, (y0 + y1) / 2
+
+
+def _apply(moves: dict):
+    """Put each pad of a moved part where `moves` takes it, from its home position; every other pad home."""
+    board = _W["board"]
+    for p in board.pads:
+        p.x, p.y, p.ang = _W["home"][id(p)]
+    for ref, (cx, cy, k) in moves.items():
+        c0x, c0y = _W["centre"][ref]
+        t = math.radians(90.0 * k)
+        for p in _W["by_ref"].get(ref, []):
+            dx, dy = p.x - c0x, p.y - c0y
+            p.x = cx + dx * math.cos(t) + dy * math.sin(t)       # counter-clockwise seen from the top, y down (edaloop's)
+            p.y = cy - dx * math.sin(t) + dy * math.cos(t)
+            p.ang = (p.ang + 90.0 * k) % 360
+
+
+def _score(moves: dict, full: bool = False):
+    from edaloop import placement
+    _apply(moves)
+    chains, width, net_width = _W["chains"]
+    c = placement.critique(_W["board"], chains, width, net_width)
+    return (c.cost, c.metrics, c.findings) if full else c.cost
+
+
+# ------------------------------------------------------------------------------------------------ geometry and moves
+
+class Layout:
+    """Courtyard boxes, for legality: each part's box as placed, turned with it, on its side."""
+
+    def __init__(self, board: kicad.Board, fixed: set[str]):
+        self.parts = {p.ref: p for p in board.parts if p.pads}
+        self.fixed = fixed
+        self.outline = board.outline
+        self.home = {r: p.box() for r, p in self.parts.items()}
+        self.centre0 = {r: _centre(p) for r, p in self.parts.items()}
+
+    def box(self, ref: str, moves: dict):
+        x0, y0, x1, y1 = self.home[ref]
+        if ref not in moves:
+            return x0, y0, x1, y1
+        cx, cy, k = moves[ref]
+        w, h = (y1 - y0, x1 - x0) if k % 2 else (x1 - x0, y1 - y0)
+        return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+
+    def overlaps(self, ref: str, moves: dict) -> int:
+        a = self.box(ref, moves)
+        side = self.parts[ref].side
+        n = 0
+        for other, part in self.parts.items():
+            if other == ref or part.side != side:
+                continue
+            b = self.box(other, moves)
+            if min(a[2], b[2]) - max(a[0], b[0]) > 1e-6 and min(a[3], b[3]) - max(a[1], b[1]) > 1e-6:
+                n += 1
+        return n
+
+    def inside(self, ref: str, moves: dict) -> bool:
+        if not self.outline:
+            return True
+        x0, y0, x1, y1 = self.box(ref, moves)
+        ox0, oy0, ox1, oy1 = self.outline
+        return x0 >= ox0 and y0 >= oy0 and x1 <= ox1 and y1 <= oy1
+
+    def legal(self, refs, moves: dict, before: dict) -> bool:
+        return all(self.inside(r, moves) and self.overlaps(r, moves) <= before[r] for r in refs)
+
+    def candidates(self, ref: str, moves: dict) -> list[dict]:
+        """The moves to try for one part, as whole new move sets."""
+        cx, cy, k = moves.get(ref, (*self.centre0[ref], 0))
+        out = [{**moves, ref: (cx + dx, cy + dy, k)} for dx, dy in NUDGES]
+        out += [{**moves, ref: (cx, cy, (k + q) % 4)} for q in (1, 2, 3)]
+        fp = self.parts[ref].footprint
+        for other, part in self.parts.items():
+            if other == ref or other in self.fixed or part.footprint != fp or part.side != self.parts[ref].side:
+                continue
+            ox, oy, ok = moves.get(other, (*self.centre0[other], 0))
+            if math.hypot(ox - cx, oy - cy) <= SWAP_RADIUS_MM:
+                out.append({**moves, ref: (ox, oy, k), other: (cx, cy, ok)})
+        return out
+
+
+REF = re.compile(r"\b[A-Z]{1,3}\d+[A-Z]?\b")
+
+
+def named_parts(findings, board, parts: set[str]) -> list[str]:
+    """The parts the critic's findings name, the costliest kind of finding first (blocked RF hops, RF hops over their
+    floor, escapes): an RF finding names its net, whose parts count; an escape finding names its parts outright."""
+    order = []
+    rank = {"blocked": 0, "over_floor": 1, "escape": 2}
+    for fid, msg, _ in sorted(findings, key=lambda f: rank.get(f[0].split(":")[-1], rank.get(f[0].split(":")[1], 3))):
+        kind = fid.split(":")[1]
+        if kind == "rf":
+            net = fid.split(":")[2]
+            refs = sorted({p.ref for p in board.net_pads(net)})
+        else:
+            refs = REF.findall(msg)
+        for r in refs:
+            if r in parts and r not in order:
+                order.append(r)
+    return order
+
+
+# ------------------------------------------------------------------------------------------------ the search
+
+def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | None = None, budget_s: float = 600.0,
+           passes: int = 10, workers: int | None = None, strip_routing: bool = False, log=print) -> dict:
+    """Refine `board_path` and write `out_path`. `fixed` is a regex of references to hold still, as well as locked
+    footprints. Returns the start and end costs and metrics, and each kept move."""
+    board = kicad.read(board_path)
+    held = {p.ref for p in board.parts if p.locked or (fixed and re.search(fixed, p.ref))}
+    layout = Layout(board, held)
+    movable = {r for r in layout.parts if r not in held}
+    before = {r: layout.overlaps(r, {}) for r in layout.parts}
+    t0 = time.time()
+    ctx = mp.get_context("fork")
+    with ctx.Pool(workers or max(1, mp.cpu_count() - 1), initializer=_init, initargs=(str(board_path), str(chains_path))) as pool:
+        _init(str(board_path), str(chains_path))
+        state = {}
+        cost, metrics, findings = _score(state, full=True)
+        start = (cost, metrics)
+        log(f"start: cost {cost:.1f}, {len(findings)} findings")
+        kept = []
+        for n in range(passes):
+            improved = False
+            for ref in named_parts(findings, _W["board"], movable):
+                if time.time() - t0 > budget_s:
+                    break
+                cands = [c for c in layout.candidates(ref, state)
+                         if layout.legal([r for r in c if c[r] != state.get(r)], c, before)]
+                if not cands:
+                    continue
+                scores = pool.map(_score, cands)
+                best = min(range(len(cands)), key=scores.__getitem__)
+                if scores[best] < cost - 1e-6:
+                    changed = sorted(r for r in cands[best] if cands[best][r] != state.get(r))
+                    log(f"pass {n + 1}: {'+'.join(changed)}: cost {cost:.1f} -> {scores[best]:.1f}")
+                    kept.append({"parts": changed, "cost": scores[best]})
+                    state, cost, improved = cands[best], scores[best], True
+            cost, metrics, findings = _score(state, full=True)
+            if not improved or time.time() - t0 > budget_s:
+                break
+    importer.place_parts(board_path, out_path, state, strip_routing=strip_routing)
+    log(f"end: cost {start[0]:.1f} -> {cost:.1f} in {time.time() - t0:.0f} s, {len(state)} parts moved; wrote {out_path}")
+    return {"start_cost": start[0], "cost": cost, "start": start[1], "metrics": metrics, "moved": sorted(state),
+            "kept": kept, "seconds": round(time.time() - t0)}
+

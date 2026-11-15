@@ -1,0 +1,45 @@
+# Refining a placement with the critic
+
+`edaroute refine` improves a placed KiCad board by local moves, each kept only if edaloop's placement critic scores the board better. It works on the board as KiCad has it, so the critic judges exactly what will be routed.
+
+```bash
+PYTHONPATH=/path/to/edaloop/src .venv/bin/edaroute refine board.kicad_pcb chains.yaml refined.kicad_pcb \
+    --fixed '^J' --budget 600 [--strip-routing]
+```
+
+It needs edaloop's placement critic (`edaloop.placement`) importable. It writes `refined.kicad_pcb`, plus `refined.kicad_pcb.refine.json` with the start and end costs and metrics, and every move it kept.
+
+## How it searches
+
+Each pass takes the parts the critic's findings name, costliest kind of finding first: blocked RF hops, then hops over their floor, then escapes. An RF finding names its net, and all of that net's parts count; an escape finding names its parts. For each part it tries:
+- **nudges** of 0.25, 0.5, 1 and 2 mm along each axis;
+- **turns** of a quarter, a half and three-quarters about the part's centre;
+- **swaps** with parts of the same footprint, on the same side, within 6 mm, which is how a row of capacitors gets back into pin order.
+
+A move is **legal** when the part's courtyard box stays inside the board outline and overlaps no other part's courtyard on its side, or no more of them than it did before. Locked footprints and any matching `--fixed` stay put.
+
+The legal moves are scored by the full critic, in parallel worker processes, and the best is kept if it lowers the cost. Passes repeat until one keeps nothing, or the budget runs out. The moved parts are written with the same footprint edit `import` uses, so nothing else in the file changes.
+
+**A capped path search.** The critic's path search for an RF hop is capped at 2 million cells, and a hop that hits the cap counts as blocked. Without the cap, a blocked hop on a bad placement can take the critic hours. Below the cap it makes no difference.
+
+## On the combiner
+
+8 minutes each, 7 critic processes. Cypress's placement is seed 1002, single-threaded, imported with `edaroute import`.
+
+| | Cypress | Cypress, refined | Hand placement | Hand, refined |
+|---|---|---|---|---|
+| Critic cost | 251.6 | **44.6** | 39.4 | **27.7** |
+| RF estimate | 519 mm | 576 mm | 608 mm | — |
+| RF hops over floor | 24 | 8 | 7 | 10 |
+| Blocked RF hops | 1 | 0 | 0 | 0 |
+| RF length over floor | 178 mm | 24 mm | 17 mm | 5 mm |
+| Escape problems | 12 | 2 | 2 | 2 |
+| RF crossings | 67 | 55 | 62 | 63 |
+| Parts moved | | 62, over 9 passes | | 8, in 1 pass |
+
+- **Cypress's placement ends near the hand placement's** after 8 minutes. Its blocked hop and 10 of its 12 escape problems are gone.
+- **The hand placement improves too.** It moves the 4 mixers and the filter before each, cutting RF excess from 17 to 5 mm. More hops end up slightly over their floor (10 against 7): the critic only costs length beyond 5% over a hop's floor, so it trades a few small overages for less total excess.
+- **KiCad's DRC** finds no courtyard or clearance errors in either refined board, only silkscreen.
+- **The critic was slower on the hand placement:** about 14 s per evaluation, against 1.5 s on Cypress's. So the search finished only one pass there.
+
+The critic judges RF paths, escapes, crossings and congestion, nothing else. Moving the mixers and filters is right by those measures. Whether it suits their supply decoupling, shielding or heat is for a person to check.

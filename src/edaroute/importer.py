@@ -69,42 +69,51 @@ def _fmt(v: float) -> str:
 
 def apply(board_path: Path, pl_path: Path, classes_json: Path, out_path: Path, strip_routing: bool = True) -> dict:
     """Write `out_path`: the board with each part where `pl_path` puts it. Returns a summary."""
-    text = Path(board_path).read_text()
     summary = json.loads(Path(classes_json).read_text())
     x0, ytop = summary["origin_mm"]
     renamed = summary.get("renamed", {}).get("parts", {})
     aux = Path(classes_json).with_name(Path(classes_json).name.replace(".classes.json", ".aux"))
     placed = bookshelf.read(aux, pl_path)
-    board = kicad.read(board_path)
+    targets = {}
+    for part in kicad.read(board_path).parts:
+        name = next((b for b, k in renamed.items() if k == part.ref), part.ref)
+        node = placed.nodes.get(name)
+        if node is None or node.fixed:
+            continue
+        assert node.orient.startswith("F") == (part.side == "bottom"), f"{part.ref}: the placement changed its side"
+        k = QUARTER[node.orient.lstrip("F")]
+        w, h = (node.h, node.w) if k % 2 else (node.w, node.h)
+        targets[part.ref] = (x0 + (node.x + w / 2) * UNIT_MM, ytop - (node.y + h / 2) * UNIT_MM, k)
+    return place_parts(board_path, out_path, targets, strip_routing, tolerance=0.75 * UNIT_MM)
 
+
+def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: bool = True, tolerance: float = 1e-6) -> dict:
+    """Write `out_path`: the board with each part in `targets` (REF -> (cx, cy, k)) moved so its outline's centre is at
+    (cx, cy) mm and turned k quarter turns counter-clockwise, seen from the top, about that centre. A part not turned
+    and within `tolerance` mm of where it was is left alone. Nothing else in the file changes, except the routing,
+    removed with `strip_routing`."""
+    text = Path(board_path).read_text()
+    board = kicad.read(board_path)
     root, _ = spans(text)
     edits: list[tuple[int, int, str]] = []
     moved = turned = 0
     fps = [c for c in root[3] if c[0] == "footprint"]
     for fp, part in zip(fps, board.parts):        # kicad.read lists footprints in file order, refs deduplicated alike
-        name = next((b for b, k in renamed.items() if k == part.ref), part.ref)
-        node = placed.nodes.get(name)
-        if node is None or node.fixed:
+        if part.ref not in targets:
             continue
-        side_flip = node.orient.startswith("F")
-        k = QUARTER[node.orient.lstrip("F")]
+        cx, cy, k = targets[part.ref]
+        k %= 4
         theta = 90.0 * k
-        # where the part was: its box centre, as export computed it
         bx0, by0, bx1, by1 = part.box()
         c0x, c0y = (bx0 + bx1) / 2, (by0 + by1) / 2
-        # where it goes: the turned box's centre, back in board millimetres (y down)
-        w, h = (node.h, node.w) if k % 2 else (node.w, node.h)
-        cx = x0 + (node.x + w / 2) * UNIT_MM
-        cy = ytop - (node.y + h / 2) * UNIT_MM
         # the footprint origin turns with the part about its centre: counter-clockwise seen from the top, y down
         t = math.radians(theta)
         dx, dy = part.x - c0x, part.y - c0y
         nx = cx + dx * math.cos(t) + dy * math.sin(t)
         ny = cy - dx * math.sin(t) + dy * math.cos(t)
         rot = (part.rotation + theta) % 360
-        if k == 0 and math.hypot(nx - part.x, ny - part.y) < 0.75 * UNIT_MM:
-            continue                     # within the export's rounding to whole units: the part didn't move
-        assert side_flip == (part.side == "bottom"), f"{part.ref}: the placement changed its side"
+        if k == 0 and math.hypot(nx - part.x, ny - part.y) < tolerance:
+            continue
         moved += 1
         turned += k != 0
         at = next(c for c in fp[3] if c[0] == "at")

@@ -32,7 +32,22 @@ def main(argv=None) -> int:
     im.add_argument("classes", type=Path, help="the export's <name>.classes.json")
     im.add_argument("out", type=Path, help="the .kicad_pcb to write")
     im.add_argument("--keep-routing", action="store_true", help="keep tracks, vias and zone fills (they won't fit the moved parts)")
+    rf = sub.add_parser("refine", help="improve a placed .kicad_pcb by local moves, each kept only if edaloop's placement critic scores it better")
+    rf.add_argument("board", type=Path)
+    rf.add_argument("chains", type=Path, help="edaloop chain spec (YAML)")
+    rf.add_argument("out", type=Path, help="the .kicad_pcb to write")
+    rf.add_argument("--fixed", help="regex of references to hold still, as well as locked footprints")
+    rf.add_argument("--budget", type=float, default=600, help="seconds to search (default 600)")
+    rf.add_argument("--passes", type=int, default=10)
+    rf.add_argument("--workers", type=int, help="parallel critic processes (default: CPUs less one)")
+    rf.add_argument("--strip-routing", action="store_true", help="remove tracks, vias and zone fills from the output")
     args = ap.parse_args(argv)
+    if args.cmd == "refine":
+        from . import refine
+        r = refine.refine(args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing)
+        if args.out:
+            Path(str(args.out) + ".refine.json").write_text(json.dumps(r, indent=1, default=str))
+        return 0
     if args.cmd == "import":
         from . import importer
         s = importer.apply(args.board, args.pl, args.classes, args.out, strip_routing=not args.keep_routing)

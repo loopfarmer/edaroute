@@ -81,6 +81,7 @@ class Part:
     locked: bool
     pads: list[Pad] = field(default_factory=list)
     courtyard: list[tuple[float, float]] = field(default_factory=list)   # board positions of its courtyard's points
+    footprint: str = ""     # library name, such as "Capacitor_SMD:C_0402_1005Metric"
 
     def box(self, margin: float = 0.25) -> tuple[float, float, float, float]:
         """The part's outline as (x0, y0, x1, y1): its courtyard's bounding box, or failing that its pads' plus margin."""
@@ -149,7 +150,7 @@ def read(path: Path) -> Board:
             seen[ref] = 0
         layer = (kid(fp, "layer") or ["", "F.Cu"])[1]
         locked = bool(kids(fp, "locked")) or "locked" in fp
-        part = Part(ref, "bottom" if layer.startswith("B.") else "top", fx, fy, frot, locked)
+        part = Part(ref, "bottom" if layer.startswith("B.") else "top", fx, fy, frot, locked, footprint=str(fp[1]))
         for pd in kids(fp, "pad"):
             pat = kid(pd, "at")
             ax, ay = place(fx, fy, frot, float(pat[1]), float(pat[2]))

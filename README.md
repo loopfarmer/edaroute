@@ -65,6 +65,6 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
 ## Cypress, CPU-only
 
-Cypress comes from our fork, [loopfarmer/Cypress](https://github.com/loopfarmer/Cypress), which builds on PyTorch 2, Python 3.11+, NumPy 2 and macOS, CPU-only. `scripts/build_cypress_cpu.sh` builds it. `scripts/run_cypress.sh design.aux` places one design, and `edaroute score design.aux --pl placed.pl` compares the result with the design's own `.pl`. Cypress places `small-1` in about 4 s. Over five 8-thread runs, its wirelength came out 25–48 % below the benchmark's own placement. Runs repeat exactly only on one thread. `docs/cypress-cpu-build.md` has the steps and the first result. There's no part rotation on CPU.
+Cypress comes from our fork, [loopfarmer/Cypress](https://github.com/loopfarmer/Cypress), which builds on PyTorch 2, Python 3.11+, NumPy 2 and macOS, CPU-only. `scripts/build_cypress_cpu.sh` builds it. `scripts/run_cypress.sh design.aux` places one design, and `edaroute score design.aux --pl placed.pl` compares the result with the design's own `.pl`. Cypress places `small-1` in about 4 s. Over five 8-thread runs, its wirelength came out 25–48 % below the benchmark's own placement. Runs repeat exactly only on one thread. `docs/cypress-cpu-build.md` has the steps and the first result. It rotates parts on CPU too. `run_cypress.sh` exits 2 when Cypress's placement fails, since Cypress itself then writes the design's own placement and exits 0.
 
 Steps 2 to 5 of the plan are still to do.

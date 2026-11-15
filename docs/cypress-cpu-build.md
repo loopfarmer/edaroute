@@ -15,9 +15,13 @@ scripts/run_cypress.sh third_party/Cypress/benchmarks/small-1/small-1.aux
 .venv/bin/edaroute score third_party/Cypress/benchmarks/small-1/small-1.aux --pl results/cypress/small-1/small-1.gp.pl
 ```
 
-There are two limits on CPU:
-- **No rotation.** The CPU op doesn't rotate parts, so `enable_rotation` stays 0.
+There are two caveats on CPU:
+- **Rotation works, but barely searches.** `enable_rotation` runs on CPU now. Upstream's search doesn't learn, though: see the fork's README.
 - **Runs repeat only on one thread.** With more than one thread, floating-point sums land in a different order each run.
+
+## Failed placements
+
+When global placement ends above `stop_overflow` (0.07 here), Cypress skips legalization and writes the design's own placement as its result, then exits 0. `scripts/run_cypress.sh` catches this from Cypress's log, prints the final overflow, and exits 2. With this config on one thread, 9 of the 20 released benchmarks fail this way: small-2, 3, 7, 11, 12, 13, 16, 18 and 20, ending at overflow 0.08–0.27 after 1,000 iterations. small-4 converges at iteration 531, only just. On more threads, other benchmarks can fail or not run to run.
 
 ## First result
 
@@ -31,4 +35,4 @@ On released benchmark `small-1` (67 parts, 86 nets), with `configs/cypress-cpu.j
 
 These are edaroute's own metrics, with lengths at the assumed 0.1 mm per unit.
 
-**Single-threaded runs repeat exactly.** Three runs gave the same placement, byte for byte. With more than one thread they don't, because floating-point atomics across threads add in a different order each run, and the spread is wide. One further 8-thread run scored exactly the benchmark's own placement, and that hasn't been explained. For comparisons that must repeat, set `num_threads` to 1 in the config. `OMP_NUM_THREADS` has no effect: the ops take their thread count from `num_threads`.
+**Single-threaded runs repeat exactly.** Three runs gave the same placement, byte for byte. With more than one thread they don't, because floating-point atomics across threads add in a different order each run, and the spread is wide. One further 8-thread run scored exactly the benchmark's own placement: it was a failed placement (see above). For comparisons that must repeat, set `num_threads` to 1 in the config. `OMP_NUM_THREADS` has no effect: the ops take their thread count from `num_threads`.

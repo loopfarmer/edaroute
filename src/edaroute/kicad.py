@@ -1,0 +1,173 @@
+"""Read a .kicad_pcb as parts for placement: each footprint's side, outline, lock, and its pads' board positions and nets.
+
+The pad transform is edaloop's (edaloop/scripts/kicad_pcb.py, validated to 0.000 mm against pcbnew's GetPosition() over
+all 1,450 pads of a two-sided board). edaloop stays the authority on it; this is a copy so edaroute needs no edaloop
+install. Two of its findings matter here:
+- one transform serves both sides: KiCad stores a flipped footprint's local coordinates already flipped;
+- a pad's own angle in the file is absolute, so it isn't added to the footprint's.
+
+Coordinates stay KiCad's: millimetres, y down.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def sexp(s: str, i: int = 0):
+    """Minimal S-expression reader, as edaloop's. Returns (node, next_index); atoms are str."""
+    n = len(s)
+    while i < n and s[i] in " \t\r\n":
+        i += 1
+    if s[i] == "(":
+        out = []
+        i += 1
+        while True:
+            while i < n and s[i] in " \t\r\n":
+                i += 1
+            if s[i] == ")":
+                return out, i + 1
+            v, i = sexp(s, i)
+            out.append(v)
+    if s[i] == '"':
+        buf = []
+        i += 1
+        while s[i] != '"':
+            if s[i] == "\\":
+                i += 1
+            buf.append(s[i])
+            i += 1
+        return "".join(buf), i + 1
+    j = i
+    while j < n and s[j] not in ' \t\r\n()"':
+        j += 1
+    return s[i:j], j
+
+
+def kids(node, tag):
+    return [c for c in node if isinstance(c, list) and c and c[0] == tag]
+
+
+def kid(node, tag):
+    g = kids(node, tag)
+    return g[0] if g else None
+
+
+def place(fx: float, fy: float, frot_deg: float, px: float, py: float) -> tuple[float, float]:
+    """A footprint-local point's board position (edaloop's transform)."""
+    t = math.radians(frot_deg)
+    return fx + px * math.cos(t) + py * math.sin(t), fy - px * math.sin(t) + py * math.cos(t)
+
+
+@dataclass
+class Pad:
+    number: str
+    x: float
+    y: float
+    hx: float               # half sizes, in the pad's own frame
+    hy: float
+    angle: float            # absolute, degrees
+    net: str
+
+
+@dataclass
+class Part:
+    ref: str
+    side: str               # "top" or "bottom"
+    x: float                # footprint origin
+    y: float
+    rotation: float         # degrees
+    locked: bool
+    pads: list[Pad] = field(default_factory=list)
+    courtyard: list[tuple[float, float]] = field(default_factory=list)   # board positions of its courtyard's points
+
+    def box(self, margin: float = 0.25) -> tuple[float, float, float, float]:
+        """The part's outline as (x0, y0, x1, y1): its courtyard's bounding box, or failing that its pads' plus margin."""
+        if self.courtyard:
+            xs, ys = zip(*self.courtyard)
+            return min(xs), min(ys), max(xs), max(ys)
+        pts = []
+        for p in self.pads:
+            r = math.hypot(p.hx, p.hy)
+            pts += [(p.x - r, p.y - r), (p.x + r, p.y + r)]
+        if not pts:
+            return self.x - margin, self.y - margin, self.x + margin, self.y + margin
+        xs, ys = zip(*pts)
+        return min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin
+
+
+@dataclass
+class Board:
+    parts: list[Part]
+    outline: tuple[float, float, float, float] | None   # Edge.Cuts bounding box
+
+    @property
+    def nets(self) -> dict[str, list[tuple[str, Pad]]]:
+        out: dict[str, list[tuple[str, Pad]]] = {}
+        for part in self.parts:
+            for pad in part.pads:
+                if pad.net:
+                    out.setdefault(pad.net, []).append((part.ref, pad))
+        return out
+
+
+def _points(item) -> list[tuple[float, float]]:
+    """Local points of a graphic item: line, rect, poly, circle, arc."""
+    pts = []
+    for tag in ("start", "end", "mid", "center"):
+        k = kid(item, tag)
+        if k:
+            pts.append((float(k[1]), float(k[2])))
+    p = kid(item, "pts")
+    if p:
+        pts += [(float(xy[1]), float(xy[2])) for xy in kids(p, "xy")]
+    if item[0] in ("fp_circle", "gr_circle") and kid(item, "center") and kid(item, "end"):
+        (cx, cy), (ex, ey) = (float(kid(item, "center")[1]), float(kid(item, "center")[2])), (float(kid(item, "end")[1]), float(kid(item, "end")[2]))
+        r = math.hypot(ex - cx, ey - cy)
+        pts += [(cx - r, cy - r), (cx + r, cy + r), (cx - r, cy + r), (cx + r, cy - r)]
+    return pts
+
+
+def read(path: Path) -> Board:
+    root, _ = sexp(Path(path).read_text())
+    parts, seen = [], {}
+    for fp in kids(root, "footprint"):
+        at = kid(fp, "at")
+        fx, fy = float(at[1]), float(at[2])
+        frot = float(at[3]) if len(at) > 3 else 0.0
+        ref = ""
+        for pr in kids(fp, "property"):
+            if len(pr) > 2 and pr[1] == "Reference":
+                ref = pr[2]
+        if not ref:
+            ref = "FP"
+        if ref in seen:                                   # duplicate references (logos, fiducials) still get a node each
+            seen[ref] += 1
+            ref = f"{ref}_{seen[ref]}"
+        else:
+            seen[ref] = 0
+        layer = (kid(fp, "layer") or ["", "F.Cu"])[1]
+        locked = bool(kids(fp, "locked")) or "locked" in fp
+        part = Part(ref, "bottom" if layer.startswith("B.") else "top", fx, fy, frot, locked)
+        for pd in kids(fp, "pad"):
+            pat = kid(pd, "at")
+            ax, ay = place(fx, fy, frot, float(pat[1]), float(pat[2]))
+            sz = kid(pd, "size")
+            nk = kid(pd, "net")
+            part.pads.append(Pad(str(pd[1]), ax, ay, float(sz[1]) / 2, float(sz[2]) / 2,
+                                 float(pat[3]) if len(pat) > 3 else 0.0, nk[-1] if nk and len(nk) > 1 else ""))
+        crt = "B.CrtYd" if part.side == "bottom" else "F.CrtYd"
+        for item in fp:
+            if isinstance(item, list) and item and item[0].startswith("fp_") and (kid(item, "layer") or ["", ""])[1] == crt:
+                part.courtyard += [place(fx, fy, frot, px, py) for px, py in _points(item)]
+        parts.append(part)
+    edge = []
+    for item in root:
+        if isinstance(item, list) and item and item[0].startswith("gr_") and (kid(item, "layer") or ["", ""])[1] == "Edge.Cuts":
+            edge += _points(item)
+    outline = None
+    if edge:
+        xs, ys = zip(*edge)
+        outline = (min(xs), min(ys), max(xs), max(ys))
+    return Board(parts, outline)

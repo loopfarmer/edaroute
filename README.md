@@ -37,6 +37,7 @@ LLM agents work at the edges of this loop, not in it: writing constraints and fl
 | Path | What |
 |---|---|
 | `src/edaroute/bookshelf.py` | Reads UCLA Bookshelf placements (Cypress's benchmark format) |
+| `src/edaroute/kicad.py`, `src/edaroute/export.py` | Export a placed KiCad board to Bookshelf, with RF, clock, ground and signal net classes and a `.wts` of their weights (`edaroute export`; see `docs/kicad-export.md`) |
 | `src/edaroute/bench.py` | The testbench: placement metrics per benchmark, plus the routed baseline where one exists |
 | `scripts/build_cypress_cpu.sh`, `scripts/run_cypress.sh` | Build Cypress CPU-only on macOS, and place one design with it |
 | `configs/cypress-cpu.json` | The placer settings: the PCB tuning space's defaults, CPU, 256 × 256 bins |

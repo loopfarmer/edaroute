@@ -17,7 +17,20 @@ def main(argv=None) -> int:
     sc = sub.add_parser("score", help="score one placement of a Bookshelf design: its own .pl, or another with --pl")
     sc.add_argument("aux", type=Path)
     sc.add_argument("--pl", type=Path, action="append", default=[], help="a placement to score; repeat to compare several")
+    ex = sub.add_parser("export", help="export a placed .kicad_pcb to Bookshelf for Cypress, with net classes and weights")
+    ex.add_argument("board", type=Path)
+    ex.add_argument("out", type=Path, help="directory for <name>.aux and the rest")
+    ex.add_argument("--name", help="design name (default: the board's file name)")
+    ex.add_argument("--chains", type=Path, help="edaloop chain spec (YAML): its nets are the rf class")
+    ex.add_argument("--classes", type=Path, help="classes YAML: rf, clock, clock_pattern, ground_pattern, weights")
+    ex.add_argument("--fixed", help="regex of references to hold still, as well as locked footprints")
     args = ap.parse_args(argv)
+    if args.cmd == "export":
+        from . import export
+        s = export.export(args.board, args.out, args.name, export.load_classes(args.chains, args.classes), args.fixed)
+        counts = {k: len(v) for k, v in s["classes"].items()}
+        print(f"wrote {args.out}/{args.name or args.board.stem}.aux: {s['parts']} parts ({len(s['fixed'])} fixed), nets by class {counts}")
+        return 0
     if args.cmd == "score":
         from . import bookshelf
         rows = [{"placement": "own .pl", **bench.score(bookshelf.read(args.aux))}]

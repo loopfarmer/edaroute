@@ -1,0 +1,25 @@
+[project]
+name = "edaroute"
+version = "0.0.1"
+description = "A PCB router that places, routes and checks together: regions negotiate their boundaries, and RF and EMI constraints price every move"
+requires-python = ">=3.11"
+dependencies = ["numpy", "pyyaml"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+edaroute = "edaroute.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 140
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

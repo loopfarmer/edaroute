@@ -153,12 +153,15 @@ def check(board_out: Path, pl_path: Path, classes_json: Path) -> float:
     placed = bookshelf.read(aux, pl_path)
     parts = {p.ref: p for p in kicad.read(board_out).parts}
     worst = 0.0
+    real = summary.get("net_class", {})
     for net in placed.nets:
         kicad_net = renamed.get("nets", {}).get(net.name, net.name)
         for pin in net.pins:
             ref = renamed.get("parts", {}).get(pin.node, pin.node)
             x, y = placed.pin_xy(pin)
             px, py = x0 + x * UNIT_MM, ytop - y * UNIT_MM
-            worst = max(worst, min(math.hypot(q.x - px, q.y - py) for q in parts[ref].pads if q.net == kicad_net))
+            # an export --segments obstacle net (PAD<k>) is one pad of any net, ground included: match any of the part's
+            pads = [q for q in parts[ref].pads if net.name not in real or q.net == kicad_net]
+            worst = max(worst, min(math.hypot(q.x - px, q.y - py) for q in pads))
     return worst
 

@@ -95,3 +95,19 @@ def test_import_of_the_own_placement_changes_nothing(tmp_path):
     importer.apply(tmp_path / "b.kicad_pcb", out / "b.pl", out / "b.classes.json", tmp_path / "same.kicad_pcb", strip_routing=False)
     assert importer.check(tmp_path / "same.kicad_pcb", out / "b.pl", out / "b.classes.json") < 0.08
     assert (tmp_path / "same.kicad_pcb").read_text() == (tmp_path / "b.kicad_pcb").read_text()
+
+
+def test_segments_for_the_clearance_term(tmp_path):
+    (tmp_path / "b.kicad_pcb").write_text(BOARD)
+    (tmp_path / "chains.yaml").write_text("width_mm: 0.4\nchains:\n  - {net: RF1, entry: J1.2, exit: U1.1}\n")
+    export.export(tmp_path / "b.kicad_pcb", tmp_path / "out", "b", export.load_classes(tmp_path / "chains.yaml"),
+                  segments=True, min_ic_pads=4)
+    doc = json.loads((tmp_path / "out" / "b.segments.json").read_text())
+    assert len(doc["obstacles"]) == 8                                   # every pad, ground included
+    kinds = sorted((s["kind"], doc["obstacles"][s["a"]]["part"], doc["obstacles"][s["b"]]["part"]) for s in doc["segments"])
+    # the RF hop J1 -> U1, and U1's escapes: SCL to R1 and N3 to J1 (RF1 is the hop's, GND is left out)
+    assert kinds == [("escape", "U1", "J1"), ("escape", "U1", "R1"), ("rf", "J1", "U1")]
+    rf = next(s for s in doc["segments"] if s["kind"] == "rf")
+    assert rf["clearance"] == 4.0 and rf["ext_b"] and not rf["ext_a"]   # (0.2 + 0.4/2) mm; U1 is an IC, J1 isn't
+    nets = (tmp_path / "out" / "b.nets").read_text()
+    assert nets.count("NetDegree : 1 PAD") == 8 and "SCL_" in doc["crossing_nets"]

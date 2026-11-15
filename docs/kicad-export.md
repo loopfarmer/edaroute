@@ -94,3 +94,35 @@ edaloop's placement critic, with the board's `chains_full.yaml`:
 Cypress's RF nets are shorter, but it puts them in each other's way: IF_DL has no path once the shorter RF lines are laid. It also ignores pin order. The step attenuators' (U11, U19, U27, U35, U42) serial-input resistors and ACG capacitors land on the far side of other pins, or out of pin order, so their escapes cross. Those are the critic's terms, still to be added to Cypress's objective.
 
 Getting the board through Cypress needed one fork fix: `PlaceDB` crashed on any design with a fixed part, and none of the benchmarks has one.
+
+## The critic's terms in Cypress (experimental)
+
+`edaroute export --segments` also writes `<name>.segments.json` and a one-pin net per pad, for the fork's segment-clearance term. The segments are two-pin connections that should be short, straight tracks:
+- each RF hop, from the chain spec's entry pad to its exit pad;
+- each IC escape: an IC's pin (6 or more pads) to the pad of each other part on its net, where at most two other parts are on it.
+
+A pin of another net closer to a segment than its clearance, plus the pin's own radius, costs the square of the shortfall. The clearance is 0.2 mm plus half the track width. It follows the critic's rules: an escape counts only its IC's own pins as in its way, an RF hop counts every pad on its side, and a segment end on an IC starts 0.6 mm out from the IC's centre.
+
+```json
+"segment_clearance_file": "results/export/board/board.segments.json",
+"segment_clearance_weight": 0.1
+```
+
+**It didn't measurably help on the combiner.** One thread, scored by the critic after `import`:
+
+| | Seed 1000 | 1001 | 1002 | Mean |
+|---|---|---|---|---|
+| No term | 455 | 275 | 252 | 327 |
+| Clearance, weight 0.1 | 273 | 398 | 363 | 344 |
+| Board's own placement | | | | 39 |
+
+Seeds differ by about 200, more than the term moves anything. What it took to get even this far:
+- **Raw, it scattered the parts.** At any weight from 1 to 1,000 it took RF length to 2,300–3,500 mm with over 50 hops blocked. It has to start once overflow is below 0.2, be scaled to wirelength's gradient, and ramp in over 200 evaluations.
+- **The exported obstacle pins changed the placement by themselves,** through each part's pin count, until the fork left them out of it.
+- **The net-crossing term, limited to RF, escape and clock nets, blew up at every weight tried** (0.3 to 10), even gated and scaled. Leave `net_crossing_weight` at 0.
+
+Global placement is too coarse a stage for the critic's findings. They're about exact pad geometry (pin order, the last millimetre into a pin), and legalization and the orientation pass then move parts by more than that. The plan's next step suits them better: local moves after legalization, accepted or rejected by the critic itself.
+
+Two tooling notes:
+- **The critic can take hours on a bad placement.** Its path search for a blocked RF hop explores the whole window three times in Python. The trials capped it at 2 million cells per search, counting a hop that hit the cap as blocked; the baseline scored the same with the cap.
+- **Score with one thread.** Cypress's runs repeat exactly only on one thread, and even then seeds differ widely.

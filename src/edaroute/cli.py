@@ -24,6 +24,8 @@ def main(argv=None) -> int:
     ex.add_argument("--chains", type=Path, help="edaloop chain spec (YAML): its nets are the rf class")
     ex.add_argument("--classes", type=Path, help="classes YAML: rf, clock, clock_pattern, ground_pattern, weights")
     ex.add_argument("--fixed", help="regex of references to hold still, as well as locked footprints")
+    ex.add_argument("--segments", action="store_true",
+                    help="also write <name>.segments.json (RF hops and IC escapes) and a one-pin net per pad, for Cypress's pin-clearance term")
     im = sub.add_parser("import", help="write a Bookshelf placement (Cypress's .gp.pl) back into the KiCad board it was exported from")
     im.add_argument("board", type=Path, help="the board export read")
     im.add_argument("pl", type=Path, help="the placement, such as results/cypress/<name>/<name>.gp.pl")
@@ -40,7 +42,8 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "export":
         from . import export
-        s = export.export(args.board, args.out, args.name, export.load_classes(args.chains, args.classes), args.fixed)
+        s = export.export(args.board, args.out, args.name, export.load_classes(args.chains, args.classes), args.fixed,
+                          segments=args.segments)
         counts = {k: len(v) for k, v in s["classes"].items()}
         print(f"wrote {args.out}/{args.name or args.board.stem}.aux: {s['parts']} parts ({len(s['fixed'])} fixed), nets by class {counts}")
         return 0

@@ -31,7 +31,7 @@ Wirelength against each board's own placement, 8 threads, one run each (runs on 
 
 | | Boards |
 |---|---|
-| Better | small-1, 3, 4, 5, 7, 8, 9, 10, 12, 13, 18, 19: 0.32–0.87× |
+| Better | small-1, 3, 4, 5, 7, 8, 9, 10, 12, 13, 18, 19: 0.29–0.94× |
 | About the same | small-6: 1.00× |
 | Worse | small-2 1.13×, 11 1.28×, 20 1.22×, 15 1.34×, 17 1.81×, 14 2.56×, 16 2.84× |
 

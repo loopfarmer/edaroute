@@ -36,5 +36,6 @@
  "macro_halo_y": 2,
  "plot_flag": 0,
  "result_dir": "",
- "legalize_max_overflow": 0.5
+ "legalize_max_overflow": 0.5,
+ "enable_rotation": 1
 }

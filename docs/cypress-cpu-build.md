@@ -16,7 +16,7 @@ scripts/run_cypress.sh third_party/Cypress/benchmarks/small-1/small-1.aux
 ```
 
 There are two caveats on CPU:
-- **Rotation is off in this config.** Set `enable_rotation` to 1 to turn it on. When global placement ends, each part then takes whichever quarter turn gives its nets the least wirelength. On the 20 released benchmarks, one thread, that cut wirelength by 3.3% on average, better on 16 and worse on 4, with every result legal. There's no way yet to fix one part's orientation while others turn.
+- **Rotation is on in this config** (`enable_rotation` 1). When global placement ends, each part takes whichever quarter turn gives its nets the least wirelength. On the 20 released benchmarks, one thread, that cut wirelength by 3.3% on average, better on 16 and worse on 4, with every result legal. Any part may turn: there's no way yet to fix one part's orientation while others turn, so set `enable_rotation` to 0 for a board where orientations must stay as they are.
 - **Runs repeat only on one thread.** With more than one thread, floating-point sums land in a different order each run.
 
 ## Failed placements

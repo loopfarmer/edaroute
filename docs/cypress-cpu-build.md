@@ -21,7 +21,21 @@ There are two caveats on CPU:
 
 ## Failed placements
 
-When global placement ends above `stop_overflow` (0.07 here), Cypress skips legalization and writes the design's own placement as its result, then exits 0. `scripts/run_cypress.sh` catches this from Cypress's log, prints the final overflow, and exits 2. With this config on one thread, 9 of the 20 released benchmarks fail this way: small-2, 3, 7, 11, 12, 13, 16, 18 and 20, ending at overflow 0.08–0.27 after 1,000 iterations. small-4 converges at iteration 531, only just. On more threads, other benchmarks can fail or not run to run.
+On these boards global placement often stalls above `stop_overflow` (0.07): at 0.08–0.27 after 1,000 iterations, however high the density weight climbs. Some parts can't be separated by the density force alone: small parts sit wholly inside large ones, held there by their nets, and identical parts stack at one spot, where their density forces cancel. Upstream Cypress then skips legalization, writes the design's own placement as its result and exits 0. At this config on one thread, 9 of the 20 released benchmarks did that.
+
+`configs/cypress-cpu.json` sets the fork's `legalize_max_overflow` to 0.5, so a stalled global placement is legalized instead, and the macro legalizer resolves the overlaps. On 8 threads all 20 benchmarks now place, and no two parts on a side overlap in any result.
+
+`scripts/run_cypress.sh` still exits 2 if placement fails, which now means global placement ended above 0.5 overflow or diverged.
+
+Wirelength against each board's own placement, 8 threads, one run each (runs on more than one thread vary):
+
+| | Boards |
+|---|---|
+| Better | small-1, 3, 4, 5, 7, 8, 9, 10, 12, 13, 18, 19: 0.32–0.87× |
+| About the same | small-6: 1.00× |
+| Worse | small-2 1.13×, 11 1.28×, 20 1.22×, 15 1.34×, 17 1.81×, 14 2.56×, 16 2.84× |
+
+small-14, 15 and 17 converge without the new setting, so their wirelength comes from the config itself. small-16 was 0.77× on one thread. Upstream picks settings per board with its tuner; this is one fixed config.
 
 ## First result
 

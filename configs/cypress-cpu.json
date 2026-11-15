@@ -5,8 +5,16 @@
  "num_bins_x": 256,
  "num_bins_y": 256,
  "global_place_stages": [
-  {"num_bins_x": 256, "num_bins_y": 256, "iteration": 1000, "learning_rate": 0.00025, "wirelength": "weighted_average",
-   "optimizer": "nesterov", "Llambda_density_weight_iteration": 1, "Lsub_iteration": 1}
+  {
+   "num_bins_x": 256,
+   "num_bins_y": 256,
+   "iteration": 1000,
+   "learning_rate": 0.00025,
+   "wirelength": "weighted_average",
+   "optimizer": "nesterov",
+   "Llambda_density_weight_iteration": 1,
+   "Lsub_iteration": 1
+  }
  ],
  "target_density": 1.0,
  "density_weight": 0.008,
@@ -27,5 +35,6 @@
  "macro_halo_x": 2,
  "macro_halo_y": 2,
  "plot_flag": 0,
- "result_dir": ""
+ "result_dir": "",
+ "legalize_max_overflow": 0.5
 }

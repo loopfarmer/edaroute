@@ -38,8 +38,10 @@ LLM agents work at the edges of this loop, not in it: writing constraints and fl
 |---|---|
 | `src/edaroute/bookshelf.py` | Reads UCLA Bookshelf placements (Cypress's benchmark format) |
 | `src/edaroute/bench.py` | The testbench: placement metrics per benchmark, plus the routed baseline where one exists |
-| `scripts/fetch_third_party.sh` | Clones Cypress at its pinned commit into `third_party/` (git ignores it) |
-| `third_party/Cypress` | NVlabs Cypress, Apache-2.0: GPU PCB placement on DREAMPlace, and its benchmark suites |
+| `scripts/build_cypress_cpu.sh`, `scripts/run_cypress.sh` | Build Cypress CPU-only on macOS, and place one design with it |
+| `configs/cypress-cpu.json` | The placer settings: the PCB tuning space's defaults, CPU, 256 × 256 bins |
+| `scripts/fetch_third_party.sh` | Clones our Cypress fork at its pinned commit into `third_party/` (git ignores it) |
+| `third_party/Cypress` | [loopfarmer/Cypress](https://github.com/loopfarmer/Cypress), our fork of NVlabs Cypress (Apache-2.0): GPU PCB placement on DREAMPlace, and its benchmark suites |
 
 ## Use
 
@@ -61,6 +63,8 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
   - The routed KiCad boards also carry their own, much tighter placement, so their routed length is a baseline for routing those boards. It isn't comparable with the HPWL of the `.pl` scored beside it.
 - **RUDY and spanning-tree lengths read low.** They are the least wire a net can use.
 
-## Not built yet
+## Cypress, CPU-only
 
-Cypress itself isn't built here yet. DREAMPlace builds with CMake, and its GPU path needs CUDA, which this Mac doesn't have. It can build CPU-only, or in Cypress's Dockerfile. Steps 2 to 5 are all still to do.
+Cypress comes from our fork, [loopfarmer/Cypress](https://github.com/loopfarmer/Cypress), which builds on PyTorch 2, Python 3.11+, NumPy 2 and macOS, CPU-only. `scripts/build_cypress_cpu.sh` builds it. `scripts/run_cypress.sh design.aux` places one design, and `edaroute score design.aux --pl placed.pl` compares the result with the design's own `.pl`. Cypress places `small-1` in about 4 s. Over five 8-thread runs, its wirelength came out 25–48 % below the benchmark's own placement. Runs repeat exactly only on one thread. `docs/cypress-cpu-build.md` has the steps and the first result. There's no part rotation on CPU.
+
+Steps 2 to 5 of the plan are still to do.

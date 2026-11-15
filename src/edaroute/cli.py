@@ -14,7 +14,16 @@ def main(argv=None) -> int:
     b = sub.add_parser("bench", help="score every Cypress benchmark's placement, and its routed baseline where there is one")
     b.add_argument("-o", "--output", type=Path, default=Path("results/baseline.json"))
     b.add_argument("--json", action="store_true")
+    sc = sub.add_parser("score", help="score one placement of a Bookshelf design: its own .pl, or another with --pl")
+    sc.add_argument("aux", type=Path)
+    sc.add_argument("--pl", type=Path, action="append", default=[], help="a placement to score; repeat to compare several")
     args = ap.parse_args(argv)
+    if args.cmd == "score":
+        from . import bookshelf
+        rows = [{"placement": "own .pl", **bench.score(bookshelf.read(args.aux))}]
+        rows += [{"placement": str(p), **bench.score(bookshelf.read(args.aux, p))} for p in args.pl]
+        print(json.dumps(rows, indent=1))
+        return 0
     if args.cmd == "bench":
         rows = bench.run(out=args.output)
         if args.json:

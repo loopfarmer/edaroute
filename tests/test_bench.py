@@ -32,3 +32,10 @@ def test_two_parallel_nets_never_cross_and_two_crossed_nets_do(tmp_path):
     crossed = bench.score(bookshelf.read(_write(tmp_path, "A 0 0 : N\nB 100 100 : N\nC 0 100 : N\nD 100 0 : N\n")))
     assert parallel["crossings"] == 0 and crossed["crossings"] == 1
     assert parallel["hpwl_mm"] == 20.0                        # 2 x 100 units at the assumed 0.1 mm
+
+
+def test_a_placer_output_can_be_scored_against_the_design(tmp_path):
+    aux = _write(tmp_path, "A 0 0 : N\nB 100 100 : N\nC 0 100 : N\nD 100 0 : N\n")
+    (tmp_path / "out.pl").write_text("UCLA pl 1.0\nA 0 0 : N\nB 100 0 : N\nC 0 100 : N\nD 100 100 : N\n")
+    assert bench.score(bookshelf.read(aux))["crossings"] == 1
+    assert bench.score(bookshelf.read(aux, tmp_path / "out.pl"))["crossings"] == 0

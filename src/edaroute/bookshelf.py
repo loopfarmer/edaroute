@@ -75,8 +75,8 @@ def _lines(path: Path):
             yield line
 
 
-def read(aux: Path) -> Design:
-    """Read a design from its .aux file."""
+def read(aux: Path, pl: Path | None = None) -> Design:
+    """Read a design from its .aux file, placed as its own .pl says or as `pl` does (such as a placer's output)."""
     aux = Path(aux)
     files = aux.read_text().split(":", 1)[1].split()
     by_ext = {Path(f).suffix: aux.parent / f for f in files}
@@ -97,7 +97,7 @@ def read(aux: Path) -> Design:
         name, rest = line.split(None, 1)
         offs = rest.split(":", 1)[1].split() if ":" in rest else ["0", "0"]
         nets[-1].pins.append(Pin(name, float(offs[0]), float(offs[1])))
-    for line in _lines(by_ext[".pl"]):
+    for line in _lines(Path(pl) if pl else by_ext[".pl"]):
         parts = line.replace(":", " ").split()
         if parts[0] in nodes:
             n = nodes[parts[0]]

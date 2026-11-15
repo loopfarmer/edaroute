@@ -1,0 +1,164 @@
+"""Write a Bookshelf placement (Cypress's .gp.pl) back into the KiCad board it was exported from.
+
+Each moved part's footprint gets a new origin and rotation; nothing else in the file changes. Optionally the board's
+routing is removed (tracks, vias and zone fills), since it no longer fits the parts.
+
+The mapping inverts `export`:
+- the .pl gives the lower-left corner of the part's box as turned, in 0.1 mm units, y up from the outline's corner;
+- its orientation is a quarter turn k from the board's own placement (N, W, S, E; F on the bottom side). Viewed from
+  the top, a part turns counter-clockwise by k * 90 degrees on either side, as Cypress's pin model turns it;
+- the box's centre stays the part's centre, and the footprint origin turns with the part about it.
+
+KiCad stores each pad's and property's angle absolute, the footprint's rotation included (edaloop's finding), so a
+turned footprint's pads and properties get the same angle added. Their positions are local and stay.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+from . import bookshelf, kicad
+from .bookshelf import UNIT_MM
+
+QUARTER = {"N": 0, "W": 1, "S": 2, "E": 3}
+
+
+def spans(s: str, i: int = 0):
+    """Parse one S-expression from s[i:], returning (node, end) where node = (tag, start, end, children)."""
+    n = len(s)
+    while s[i] in " \t\r\n":
+        i += 1
+    if s[i] != "(":
+        raise ValueError(f"expected ( at {i}")
+    start, i, children, tag = i, i + 1, [], None
+    while True:
+        while s[i] in " \t\r\n":
+            i += 1
+        c = s[i]
+        if c == ")":
+            return (tag, start, i + 1, children), i + 1
+        if c == "(":
+            child, i = spans(s, i)
+            children.append(child)
+        elif c == '"':
+            i += 1
+            while s[i] != '"':
+                i += 2 if s[i] == "\\" else 1
+            i += 1
+        else:
+            j = i
+            while j < n and s[j] not in ' \t\r\n()"':
+                j += 1
+            if tag is None:
+                tag = s[i:j]
+            i = j
+
+
+def _atoms(s: str, node) -> list[str]:
+    """The bare atoms of a node like (at 1 2 90): its text between the tag and the close paren, split."""
+    _, a, b, children = node
+    body = s[a + 1:b - 1]
+    return body.split()[1:] if not children else []
+
+
+def _fmt(v: float) -> str:
+    t = f"{v:.6f}".rstrip("0").rstrip(".")
+    return "0" if t in ("-0", "") else t
+
+
+def apply(board_path: Path, pl_path: Path, classes_json: Path, out_path: Path, strip_routing: bool = True) -> dict:
+    """Write `out_path`: the board with each part where `pl_path` puts it. Returns a summary."""
+    text = Path(board_path).read_text()
+    summary = json.loads(Path(classes_json).read_text())
+    x0, ytop = summary["origin_mm"]
+    renamed = summary.get("renamed", {}).get("parts", {})
+    aux = Path(classes_json).with_name(Path(classes_json).name.replace(".classes.json", ".aux"))
+    placed = bookshelf.read(aux, pl_path)
+    board = kicad.read(board_path)
+
+    root, _ = spans(text)
+    edits: list[tuple[int, int, str]] = []
+    moved = turned = 0
+    fps = [c for c in root[3] if c[0] == "footprint"]
+    for fp, part in zip(fps, board.parts):        # kicad.read lists footprints in file order, refs deduplicated alike
+        name = next((b for b, k in renamed.items() if k == part.ref), part.ref)
+        node = placed.nodes.get(name)
+        if node is None or node.fixed:
+            continue
+        side_flip = node.orient.startswith("F")
+        k = QUARTER[node.orient.lstrip("F")]
+        theta = 90.0 * k
+        # where the part was: its box centre, as export computed it
+        bx0, by0, bx1, by1 = part.box()
+        c0x, c0y = (bx0 + bx1) / 2, (by0 + by1) / 2
+        # where it goes: the turned box's centre, back in board millimetres (y down)
+        w, h = (node.h, node.w) if k % 2 else (node.w, node.h)
+        cx = x0 + (node.x + w / 2) * UNIT_MM
+        cy = ytop - (node.y + h / 2) * UNIT_MM
+        # the footprint origin turns with the part about its centre: counter-clockwise seen from the top, y down
+        t = math.radians(theta)
+        dx, dy = part.x - c0x, part.y - c0y
+        nx = cx + dx * math.cos(t) + dy * math.sin(t)
+        ny = cy - dx * math.sin(t) + dy * math.cos(t)
+        rot = (part.rotation + theta) % 360
+        if k == 0 and math.hypot(nx - part.x, ny - part.y) < 0.75 * UNIT_MM:
+            continue                     # within the export's rounding to whole units: the part didn't move
+        assert side_flip == (part.side == "bottom"), f"{part.ref}: the placement changed its side"
+        moved += 1
+        turned += k != 0
+        at = next(c for c in fp[3] if c[0] == "at")
+        edits.append((at[1], at[2], f"(at {_fmt(nx)} {_fmt(ny)}{'' if rot == 0 else ' ' + _fmt(rot)})"))
+        if k:
+            for child in fp[3]:
+                if child[0] in ("pad", "property", "fp_text"):
+                    cat = next((c for c in child[3] if c[0] == "at"), None)
+                    if cat is None:
+                        continue
+                    a = _atoms(text, cat)
+                    ang = (float(a[2]) if len(a) > 2 else 0.0) + theta
+                    edits.append((cat[1], cat[2], f"(at {a[0]} {a[1]} {_fmt(ang % 360)})"))
+    stripped = {"segment": 0, "arc": 0, "via": 0, "filled_polygon": 0}
+    if strip_routing:
+        for child in root[3]:
+            if child[0] in ("segment", "arc", "via"):
+                edits.append(_whole_line(text, child[1], child[2]))
+                stripped[child[0]] += 1
+            elif child[0] == "zone":
+                for z in child[3]:
+                    if z[0] == "filled_polygon":
+                        edits.append(_whole_line(text, z[1], z[2]))
+                        stripped["filled_polygon"] += 1
+    out = text
+    for a, b, new in sorted(edits, reverse=True):
+        out = out[:a] + new + out[b:]
+    Path(out_path).write_text(out)
+    return {"moved": moved, "turned": turned, "stripped": stripped, "out": str(out_path)}
+
+
+def _whole_line(s: str, a: int, b: int) -> tuple[int, int, str]:
+    """Delete s[a:b] with the indentation and newline around it."""
+    la = s.rfind("\n", 0, a)
+    if la != -1 and not s[la + 1:a].strip():
+        a = la
+    return a, b, ""
+
+
+def check(board_out: Path, pl_path: Path, classes_json: Path) -> float:
+    """The largest distance, in mm, between a pad of the written board and where the placement puts that pin."""
+    summary = json.loads(Path(classes_json).read_text())
+    x0, ytop = summary["origin_mm"]
+    renamed = summary.get("renamed", {})
+    aux = Path(classes_json).with_name(Path(classes_json).name.replace(".classes.json", ".aux"))
+    placed = bookshelf.read(aux, pl_path)
+    parts = {p.ref: p for p in kicad.read(board_out).parts}
+    worst = 0.0
+    for net in placed.nets:
+        kicad_net = renamed.get("nets", {}).get(net.name, net.name)
+        for pin in net.pins:
+            ref = renamed.get("parts", {}).get(pin.node, pin.node)
+            x, y = placed.pin_xy(pin)
+            px, py = x0 + x * UNIT_MM, ytop - y * UNIT_MM
+            worst = max(worst, min(math.hypot(q.x - px, q.y - py) for q in parts[ref].pads if q.net == kicad_net))
+    return worst
+

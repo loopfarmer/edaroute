@@ -24,7 +24,20 @@ def main(argv=None) -> int:
     ex.add_argument("--chains", type=Path, help="edaloop chain spec (YAML): its nets are the rf class")
     ex.add_argument("--classes", type=Path, help="classes YAML: rf, clock, clock_pattern, ground_pattern, weights")
     ex.add_argument("--fixed", help="regex of references to hold still, as well as locked footprints")
+    im = sub.add_parser("import", help="write a Bookshelf placement (Cypress's .gp.pl) back into the KiCad board it was exported from")
+    im.add_argument("board", type=Path, help="the board export read")
+    im.add_argument("pl", type=Path, help="the placement, such as results/cypress/<name>/<name>.gp.pl")
+    im.add_argument("classes", type=Path, help="the export's <name>.classes.json")
+    im.add_argument("out", type=Path, help="the .kicad_pcb to write")
+    im.add_argument("--keep-routing", action="store_true", help="keep tracks, vias and zone fills (they won't fit the moved parts)")
     args = ap.parse_args(argv)
+    if args.cmd == "import":
+        from . import importer
+        s = importer.apply(args.board, args.pl, args.classes, args.out, strip_routing=not args.keep_routing)
+        worst = importer.check(args.out, args.pl, args.classes)
+        print(f"wrote {args.out}: {s['moved']} parts moved, {s['turned']} turned; removed {s['stripped']}; "
+              f"worst pad-to-placement distance {worst * 1000:.0f} um")
+        return 0
     if args.cmd == "export":
         from . import export
         s = export.export(args.board, args.out, args.name, export.load_classes(args.chains, args.classes), args.fixed)

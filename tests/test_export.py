@@ -64,3 +64,34 @@ def test_classes_weights_and_names(tmp_path):
     assert d.nodes["R1"].orient == "FN" and d.nodes["U1"].orient == "N"
     aux = (tmp_path / "out" / "b.aux").read_text()
     assert "b.wts" in aux and json.loads((tmp_path / "out" / "b.classes.json").read_text())["parts"] == 3
+
+
+def test_import_puts_pads_where_the_placement_puts_pins(tmp_path):
+    from edaroute import importer
+    _, d = _export(tmp_path)
+    out = tmp_path / "out"
+    # move and turn U1 a quarter turn (W) and R1, on the bottom, a half turn (FS); J1 is fixed and stays
+    lines = []
+    for n in d.nodes.values():
+        x, y, o = n.x, n.y, n.orient
+        if n.name == "U1":
+            x, y, o = x + 50, y + 20, "W"
+        if n.name == "R1":
+            x, y, o = x - 30, y + 10, "FS"
+        lines.append(f"{n.name} {x:g} {y:g} : {o}{' /FIXED' if n.fixed else ''}")
+    (out / "moved.pl").write_text("UCLA pl 1.0\n\n" + "\n".join(lines) + "\n")
+    r = importer.apply(tmp_path / "b.kicad_pcb", out / "moved.pl", out / "b.classes.json", tmp_path / "moved.kicad_pcb")
+    assert (r["moved"], r["turned"]) == (2, 2)
+    assert importer.check(tmp_path / "moved.kicad_pcb", out / "moved.pl", out / "b.classes.json") < 0.08
+    parts = {p.ref: p for p in kicad.read(tmp_path / "moved.kicad_pcb").parts}
+    assert parts["U1"].rotation == 180 and parts["R1"].rotation == 210 and (parts["J1"].x, parts["J1"].y) == (35, 5)
+    assert {p.angle for p in parts["U1"].pads} == {180.0}               # pad angles are absolute, so they turn too
+
+
+def test_import_of_the_own_placement_changes_nothing(tmp_path):
+    from edaroute import importer
+    _export(tmp_path)
+    out = tmp_path / "out"
+    importer.apply(tmp_path / "b.kicad_pcb", out / "b.pl", out / "b.classes.json", tmp_path / "same.kicad_pcb", strip_routing=False)
+    assert importer.check(tmp_path / "same.kicad_pcb", out / "b.pl", out / "b.classes.json") < 0.08
+    assert (tmp_path / "same.kicad_pcb").read_text() == (tmp_path / "b.kicad_pcb").read_text()

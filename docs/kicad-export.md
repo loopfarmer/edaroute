@@ -1,4 +1,4 @@
-# KiCad to Bookshelf, with net classes
+# KiCad to Bookshelf and back, with net classes
 
 `edaroute export` turns a placed `.kicad_pcb` into a Bookshelf design that Cypress can place. Each net is put in a class, and each class gets a weight Cypress uses.
 
@@ -62,6 +62,35 @@ Wirelength against the board's own placement:
 | Clock | 355 mm | 179 mm (0.50×) |
 | Signal | 2,823 mm | 1,607 mm (0.57×) |
 
-That doesn't make the placement better for RF. Cypress knows nothing of chain order, escape, or the critic's limiter rule. Judging that needs the placement written back to the board and `edaloop critic` run on it, and there's no import back to KiCad yet.
+That doesn't make the placement better for RF: Cypress knows nothing of chain order, escape, or the critic's limiter rule. The critic below shows how it falls short.
+
+## Back to KiCad
+
+```bash
+.venv/bin/edaroute import board.kicad_pcb results/cypress/board/board.gp.pl \
+    results/export/board/board.classes.json results/export/board/board_cypress.kicad_pcb
+```
+
+`import` writes a copy of the board with each moved part at its new position and turn:
+- **Only placement numbers change.** For each moved part it rewrites the footprint's own `(at …)`, and for a turned part each pad's and property's angle too: KiCad stores those absolute, the footprint's rotation included. Local positions stay as they are.
+- **Routing is removed** (tracks, vias and zone fills), since it no longer fits; `--keep-routing` keeps it.
+- **Unmoved parts are left alone.** A part that hasn't turned and is within the export's 0.1 mm rounding of where it was isn't touched. Importing the board's own placement writes the file back byte for byte; the tests check that, and so did a run on the combiner.
+
+It then re-reads the written board and reports the largest distance between a pad and where the placement puts its pin. On the combiner that was 62 µm, over 269 moved parts, 71 of them turned. KiCad opens the result, and its DRC finds no courtyard overlaps or clearance errors, only silkscreen findings, plus the unconnected items left by removing the routing.
+
+## The critic on Cypress's combiner
+
+edaloop's placement critic, with the board's `chains_full.yaml`:
+
+| | Board's own | Cypress |
+|---|---|---|
+| Critic cost | 39.4 | 281.0 |
+| RF length, estimated | 609 mm | 494 mm |
+| RF hops over their floor | 7 of 95 | 25, plus 1 with no path |
+| RF length over floor | 17 mm | 202 mm |
+| Escape problems | 2 | 13 |
+| RF crossings | 62 | 68 |
+
+Cypress's RF nets are shorter, but it puts them in each other's way: IF_DL has no path once the shorter RF lines are laid. It also ignores pin order. The step attenuators' (U11, U19, U27, U35, U42) serial-input resistors and ACG capacitors land on the far side of other pins, or out of pin order, so their escapes cross. Those are the critic's terms, still to be added to Cypress's objective.
 
 Getting the board through Cypress needed one fork fix: `PlaceDB` crashed on any design with a fixed part, and none of the benchmarks has one.

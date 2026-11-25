@@ -41,10 +41,14 @@ def main(argv=None) -> int:
     rf.add_argument("--passes", type=int, default=10)
     rf.add_argument("--workers", type=int, help="parallel critic processes (default: CPUs less one)")
     rf.add_argument("--strip-routing", action="store_true", help="remove tracks, vias and zone fills from the output")
+    rf.add_argument("--zones", choices=["refill", "strip", "keep"], default="refill",
+                    help="zone fills made before the moves: refill them with kicad-cli (default; strips them if kicad-cli "
+                         "is missing or fails), strip them, or keep them stale")
     args = ap.parse_args(argv)
     if args.cmd == "refine":
         from . import refine
-        r = refine.refine(args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing)
+        r = refine.refine(args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing,
+                          args.zones)
         if args.out:
             Path(str(args.out) + ".refine.json").write_text(json.dumps(r, indent=1, default=str))
         return 0

@@ -4,7 +4,7 @@
 
 ```bash
 PYTHONPATH=/path/to/edaloop/src .venv/bin/edaroute refine board.kicad_pcb chains.yaml refined.kicad_pcb \
-    --fixed '^J' --budget 600 [--strip-routing]
+    --fixed '^J' --budget 600 [--zones refill|strip|keep] [--strip-routing]
 ```
 
 It needs edaloop's placement critic (`edaloop.placement`) importable. It writes `refined.kicad_pcb`, plus `refined.kicad_pcb.refine.json` with the start and end costs and metrics, and every move it kept.
@@ -18,7 +18,9 @@ Each pass takes the parts the critic's findings name, costliest kind of finding 
 
 A move is **legal** when the part's courtyard box stays inside the board outline and overlaps no other part's courtyard on its side, or no more of them than it did before. Locked footprints and any matching `--fixed` stay put.
 
-The legal moves are scored by the full critic, in parallel worker processes, and the best is kept if it lowers the cost. Passes repeat until one keeps nothing, or the budget runs out. The moved parts are written with the same footprint edit `import` uses, so nothing else in the file changes.
+The legal moves are scored by the full critic, in parallel worker processes, and the best is kept if it lowers the cost. Passes repeat until one keeps nothing, or the budget runs out. The moved parts are written with the same footprint edit `import` uses, so nothing else in the file changes, except the zone fills.
+
+**Zone fills.** A pour filled before the moves overlaps the pads that moved into it, and KiCad's DRC then reports clearance and solder-mask-bridge errors in it that a refill makes vanish (10 and 8 of them on one refined board). So refine doesn't leave old fills in its output. By default (`--zones refill`) KiCad refills every zone and saves the board, through `kicad-cli pcb drc --refill-zones --save-board`; KiCad rewrites the file in its own format as it saves. If kicad-cli is missing (set `KICAD_CLI` to point at it) or fails, the fills are stripped instead. `--zones strip` always strips them, keeping the zone outlines, and KiCad refills them when the board is opened or checked with `--refill-zones`. `--zones keep` leaves the old fills, stale. The report's `zones` entry says which happened, and why when they were stripped.
 
 **A capped path search.** The critic's path search for an RF hop is capped at 2 million cells, and a hop that hits the cap counts as blocked. Without the cap, a blocked hop on a bad placement can take the critic hours. Below the cap it makes no difference.
 

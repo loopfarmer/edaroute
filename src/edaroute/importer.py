@@ -87,11 +87,12 @@ def apply(board_path: Path, pl_path: Path, classes_json: Path, out_path: Path, s
     return place_parts(board_path, out_path, targets, strip_routing, tolerance=0.75 * UNIT_MM)
 
 
-def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: bool = True, tolerance: float = 1e-6) -> dict:
+def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: bool = True, tolerance: float = 1e-6,
+                strip_fills: bool = False) -> dict:
     """Write `out_path`: the board with each part in `targets` (REF -> (cx, cy, k)) moved so its outline's centre is at
     (cx, cy) mm and turned k quarter turns counter-clockwise, seen from the top, about that centre. A part not turned
     and within `tolerance` mm of where it was is left alone. Nothing else in the file changes, except the routing,
-    removed with `strip_routing`."""
+    removed with `strip_routing`, or only the zone fills (the zone outlines stay), removed with `strip_fills`."""
     text = Path(board_path).read_text()
     board = kicad.read(board_path)
     root, _ = spans(text)
@@ -128,9 +129,9 @@ def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: 
                     ang = (float(a[2]) if len(a) > 2 else 0.0) + theta
                     edits.append((cat[1], cat[2], f"(at {a[0]} {a[1]} {_fmt(ang % 360)})"))
     stripped = {"segment": 0, "arc": 0, "via": 0, "filled_polygon": 0}
-    if strip_routing:
+    if strip_routing or strip_fills:
         for child in root[3]:
-            if child[0] in ("segment", "arc", "via"):
+            if child[0] in ("segment", "arc", "via") and strip_routing:
                 edits.append(_whole_line(text, child[1], child[2]))
                 stripped[child[0]] += 1
             elif child[0] == "zone":

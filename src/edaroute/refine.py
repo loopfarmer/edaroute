@@ -18,7 +18,11 @@ from __future__ import annotations
 
 import math
 import multiprocessing as mp
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -192,12 +196,81 @@ def named_parts(findings, board, parts: set[str]) -> list[str]:
     return order
 
 
+# ------------------------------------------------------------------------------------------------ zone fills
+
+ZONE_MODES = ("refill", "strip", "keep")
+
+
+def kicad_cli() -> str | None:
+    """kicad-cli: $KICAD_CLI, else on PATH, else in the macOS app bundle."""
+    if os.environ.get("KICAD_CLI"):
+        return os.environ["KICAD_CLI"]
+    found = shutil.which("kicad-cli")
+    if found:
+        return found
+    bundle = Path("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli")
+    return str(bundle) if bundle.exists() else None
+
+
+def _zone_counts(path: Path) -> tuple[int, int]:
+    """(zones, filled polygons) in a board file."""
+    root, _ = importer.spans(Path(path).read_text())
+    zones = [c for c in root[3] if c[0] == "zone"]
+    return len(zones), sum(1 for z in zones for c in z[3] if c[0] == "filled_polygon")
+
+
+def settle_zones(path: Path, mode: str = "refill", strip_routing: bool = False, log=print) -> dict:
+    """Leave no zone fill in `path` that was filled before the parts moved. A fill from before overlaps the moved pads,
+    and KiCad's DRC reports clearance and mask-bridge errors in it that a refill makes vanish.
+    - refill: KiCad refills every zone and saves the board (`kicad-cli pcb drc --refill-zones --save-board`). If
+      kicad-cli is missing or fails, the fills are stripped instead and the reason recorded.
+    - strip: the fills are removed and the zone outlines kept; KiCad refills them when the board is opened or checked
+      with `--refill-zones`.
+    - keep: the old fills stay, recorded as stale.
+    Returns what was done, for the report."""
+    if mode not in ZONE_MODES:
+        raise ValueError(f"zone mode {mode!r}: one of {', '.join(ZONE_MODES)}")
+    zones, fills = _zone_counts(path)
+    if not zones:
+        return {"zones": 0, "fills": "none"}
+    if strip_routing:
+        return {"zones": zones, "fills": "stripped", "why": "--strip-routing removes zone fills"}
+    if mode == "keep":
+        log(f"zones: {zones} kept with their fills from before the moves; refill before DRC")
+        return {"zones": zones, "fills": "stale", "why": "--zones keep"}
+    why = "--zones strip"
+    if mode == "refill":
+        cli = kicad_cli()
+        if cli is None:
+            why = "kicad-cli not found (set KICAD_CLI)"
+        else:
+            with tempfile.TemporaryDirectory() as d:
+                try:
+                    r = subprocess.run([cli, "pcb", "drc", "--refill-zones", "--save-board", "--format", "json",
+                                        "-o", str(Path(d) / "drc.json"), str(path)], check=False, capture_output=True, text=True, timeout=900)
+                    ok, detail = r.returncode == 0, (r.stderr or r.stdout).strip().splitlines()[-1:] or [""]
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    ok, detail = False, [str(e)]
+            if ok:
+                _, fills = _zone_counts(path)
+                log(f"zones: {zones} refilled by KiCad ({fills} filled polygons)")
+                return {"zones": zones, "fills": "refilled", "filled_polygons": fills}
+            why = f"kicad-cli failed to refill: {detail[0]}"
+    importer.place_parts(path, path, {}, strip_routing=False, strip_fills=True)
+    log(f"zones: {zones} fills stripped ({why}); KiCad refills them on open, or DRC with --refill-zones")
+    return {"zones": zones, "fills": "stripped", "why": why}
+
+
 # ------------------------------------------------------------------------------------------------ the search
 
 def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | None = None, budget_s: float = 600.0,
-           passes: int = 10, workers: int | None = None, strip_routing: bool = False, log=print) -> dict:
+           passes: int = 10, workers: int | None = None, strip_routing: bool = False, zones: str = "refill",
+           log=print) -> dict:
     """Refine `board_path` and write `out_path`. `fixed` is a regex of references to hold still, as well as locked
-    footprints. Returns the start and end costs and metrics, and each kept move."""
+    footprints. `zones` says what happens to zone fills made before the moves (see `settle_zones`). Returns the start
+    and end costs and metrics, each kept move, and what was done to the zone fills."""
+    if zones not in ZONE_MODES:
+        raise ValueError(f"zone mode {zones!r}: one of {', '.join(ZONE_MODES)}")
     board = kicad.read(board_path)
     held = {p.ref for p in board.parts if p.locked or (fixed and re.search(fixed, p.ref))}
     layout = Layout(board, held)
@@ -232,7 +305,8 @@ def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | Non
             if not improved or time.time() - t0 > budget_s:
                 break
     importer.place_parts(board_path, out_path, state, strip_routing=strip_routing)
+    zone_report = settle_zones(out_path, zones, strip_routing, log)
     log(f"end: cost {start[0]:.1f} -> {cost:.1f} in {time.time() - t0:.0f} s, {len(state)} parts moved; wrote {out_path}")
     return {"start_cost": start[0], "cost": cost, "start": start[1], "metrics": metrics, "moved": sorted(state),
-            "kept": kept, "seconds": round(time.time() - t0)}
+            "kept": kept, "zones": zone_report, "seconds": round(time.time() - t0)}
 

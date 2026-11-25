@@ -239,3 +239,42 @@ def test_a_real_refine_records_moves_that_replay_to_its_output(tmp_path):
     assert sorted(r["placements"]) == r["moved"]
     refine.replay(tmp_path / "b.kicad_pcb", r, tmp_path / "replayed.kicad_pcb", log=lambda *_: None)
     assert (tmp_path / "replayed.kicad_pcb").read_text() == (tmp_path / "out.kicad_pcb").read_text()
+
+
+# ------------------------------------------------------------------------------------------------ R4: the chain spec beside the board
+
+def test_chains_default_to_the_one_edaloop_build_writes(tmp_path):
+    board = tmp_path / "gain_block.kicad_pcb"
+    board.write_text(BOARD)
+    assert refine.default_chains(board) == tmp_path / "chains_gain_block.yaml"
+    with pytest.raises(FileNotFoundError, match="chains_gain_block.yaml"):
+        refine.find_chains(board)
+    (tmp_path / "chains_gain_block.yaml").write_text("chains: []\n")
+    assert refine.find_chains(board) == tmp_path / "chains_gain_block.yaml"
+    (tmp_path / "other.yaml").write_text("chains: []\n")
+    assert refine.find_chains(board, tmp_path / "other.yaml") == tmp_path / "other.yaml"      # a named one wins
+    with pytest.raises(FileNotFoundError, match="nope.yaml"):
+        refine.find_chains(board, tmp_path / "nope.yaml")
+
+
+def test_cli_parses_with_and_without_chains(tmp_path, monkeypatch):
+    from edaroute import cli
+    seen = {}
+
+    def fake(board, chains, out, *a, **k):
+        seen.update(board=board, chains=chains, out=out)
+        return {}
+    monkeypatch.setattr(refine, "use_edaloop", lambda *_: None)
+    monkeypatch.setattr(refine, "refine", fake)
+    (tmp_path / "b.kicad_pcb").write_text(BOARD)
+    (tmp_path / "chains_b.yaml").write_text("chains: []\n")
+    (tmp_path / "c.yaml").write_text("chains: []\n")
+    assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), str(tmp_path / "o.kicad_pcb")]) == 0
+    assert seen["chains"] == tmp_path / "chains_b.yaml" and seen["out"] == tmp_path / "o.kicad_pcb"
+    assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), str(tmp_path / "c.yaml"), str(tmp_path / "o.kicad_pcb")]) == 0
+    assert seen["chains"] == tmp_path / "c.yaml"
+    # forgetting OUT must not write over the chain spec
+    assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), str(tmp_path / "c.yaml")]) == 2
+    assert (tmp_path / "c.yaml").read_text() == "chains: []\n"
+    (tmp_path / "chains_b.yaml").unlink()
+    assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), str(tmp_path / "o.kicad_pcb")]) == 2

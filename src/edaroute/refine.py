@@ -351,16 +351,37 @@ def settle_zones(path: Path, mode: str = "refill", strip_routing: bool = False, 
 
 # ------------------------------------------------------------------------------------------------ the search
 
-def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | None = None, budget_s: float = 600.0,
+def default_chains(board_path: Path) -> Path:
+    """The chain spec `edaloop build` writes beside a board: chains_<name>.yaml for <name>.kicad_pcb."""
+    return Path(board_path).parent / f"chains_{Path(board_path).stem}.yaml"
+
+
+def find_chains(board_path: Path, chains_path: Path | None = None) -> Path:
+    """`chains_path`, or the one beside the board. Raises FileNotFoundError, saying which file it looked for."""
+    if chains_path is not None:
+        if not Path(chains_path).is_file():
+            raise FileNotFoundError(f"chain spec {chains_path}: no such file")
+        return Path(chains_path)
+    found = default_chains(board_path)
+    if not found.is_file():
+        raise FileNotFoundError(f"no chain spec given, and none beside the board ({found}, as edaloop build writes it); "
+                                f"name one: edaroute refine BOARD CHAINS OUT")
+    return found
+
+
+def refine(board_path: Path, chains_path: Path | None, out_path: Path, fixed: str | None = None, budget_s: float = 600.0,
            passes: int = 10, workers: int | None = None, strip_routing: bool = False, zones: str = "refill",
            edaloop: str | Path | None = None, log=print) -> dict:
-    """Refine `board_path` and write `out_path`. `fixed` is a regex of references to hold still, as well as locked
+    """Refine `board_path` and write `out_path`. `chains_path` is edaloop's chain spec; None takes the one beside the
+    board (`default_chains`). `fixed` is a regex of references to hold still, as well as locked
     footprints. `zones` says what happens to zone fills made before the moves (see `settle_zones`). Returns the start
     and end costs and metrics, each kept move, and what was done to the zone fills. `edaloop` is where to find edaloop,
     if Python can't already (see `use_edaloop`)."""
     if zones not in ZONE_MODES:
         raise ValueError(f"zone mode {zones!r}: one of {', '.join(ZONE_MODES)}")
     use_edaloop(edaloop)
+    chains_path = find_chains(board_path, chains_path)
+    log(f"chains: {chains_path}")
     board = kicad.read(board_path)
     held = {p.ref for p in board.parts if p.locked or (fixed and re.search(fixed, p.ref))}
     layout = Layout(board, held)
@@ -397,6 +418,6 @@ def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | Non
     importer.place_parts(board_path, out_path, state, strip_routing=strip_routing)
     zone_report = settle_zones(out_path, zones, strip_routing, log)
     log(f"end: cost {start[0]:.1f} -> {cost:.1f} in {time.time() - t0:.0f} s, {len(state)} parts moved; wrote {out_path}")
-    return {"start_cost": start[0], "cost": cost, "start": start[1], "metrics": metrics, "moved": sorted(state),
+    return {"chains": str(chains_path), "start_cost": start[0], "cost": cost, "start": start[1], "metrics": metrics, "moved": sorted(state),
             "kept": kept, "placements": placements(state), "zones": zone_report, "seconds": round(time.time() - t0)}
 

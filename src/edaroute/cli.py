@@ -35,7 +35,8 @@ def main(argv=None) -> int:
     im.add_argument("--keep-routing", action="store_true", help="keep tracks, vias and zone fills (they won't fit the moved parts)")
     rf = sub.add_parser("refine", help="improve a placed .kicad_pcb by local moves, each kept only if edaloop's placement critic scores it better")
     rf.add_argument("board", type=Path)
-    rf.add_argument("chains", type=Path, help="edaloop chain spec (YAML)")
+    rf.add_argument("chains", type=Path, nargs="?",
+                    help="edaloop chain spec (YAML); default chains_<name>.yaml beside <name>.kicad_pcb, as edaloop build writes it")
     rf.add_argument("out", type=Path, help="the .kicad_pcb to write")
     rf.add_argument("--fixed", help="regex of references to hold still, as well as locked footprints")
     rf.add_argument("--budget", type=float, default=600, help="seconds to search (default 600)")
@@ -60,9 +61,13 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "refine":
         from . import refine
+        if args.out.suffix != ".kicad_pcb":
+            print(f"edaroute refine: the output {args.out} isn't a .kicad_pcb (usage: refine BOARD [CHAINS] OUT)", file=sys.stderr)
+            return 2
         try:
             refine.use_edaloop(args.edaloop)
-        except refine.EdaloopMissing as e:
+            args.chains = refine.find_chains(args.board, args.chains)
+        except (refine.EdaloopMissing, FileNotFoundError) as e:
             print(f"edaroute refine: {e}", file=sys.stderr)
             return 2
         r = refine.refine(args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing,

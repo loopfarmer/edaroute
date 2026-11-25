@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from . import bench
@@ -44,11 +45,18 @@ def main(argv=None) -> int:
     rf.add_argument("--zones", choices=["refill", "strip", "keep"], default="refill",
                     help="zone fills made before the moves: refill them with kicad-cli (default; strips them if kicad-cli "
                          "is missing or fails), strip them, or keep them stale")
+    rf.add_argument("--edaloop", type=Path, metavar="PATH",
+                    help="the edaloop repository (or its src) to take the placement critic from, if it isn't installed")
     args = ap.parse_args(argv)
     if args.cmd == "refine":
         from . import refine
+        try:
+            refine.use_edaloop(args.edaloop)
+        except refine.EdaloopMissing as e:
+            print(f"edaroute refine: {e}", file=sys.stderr)
+            return 2
         r = refine.refine(args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing,
-                          args.zones)
+                          args.zones, args.edaloop)
         if args.out:
             Path(str(args.out) + ".refine.json").write_text(json.dumps(r, indent=1, default=str))
         return 0

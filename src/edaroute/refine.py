@@ -12,7 +12,8 @@ A move is legal when the part's courtyard box stays inside the board outline and
 or no more of them than it did before. The legal moves are scored in parallel, and the best is kept if it lowers the
 critic's cost. Passes repeat until one keeps nothing, or the time budget runs out.
 
-Needs edaloop (its placement critic, `edaloop.placement`) importable.
+Needs edaloop (its placement critic, `edaloop.placement`): installed (the `refine` extra), on PYTHONPATH, or named with
+`--edaloop PATH`. `use_edaloop` checks it before any work starts.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -38,6 +40,37 @@ SEARCH_CAP = 2_000_000          # cells one RF path search may expand before it 
 class State:
     """Each moved part's outline centre (mm, y down) and quarter turns from the board's own placement."""
     moves: dict[str, tuple[float, float, int]] = field(default_factory=dict)
+
+
+# ------------------------------------------------------------------------------------------------ finding edaloop
+
+class EdaloopMissing(RuntimeError):
+    """edaloop, whose placement critic refine needs, can't be imported."""
+
+
+def use_edaloop(path: str | Path | None = None) -> Path:
+    """Make edaloop importable, from `path` (its repository or that repository's `src`) if given, else from wherever
+    Python finds it, and return the package directory. Raises EdaloopMissing, saying how to fix it, when it isn't there.
+    Worker processes are forked, so they inherit the import path set here."""
+    if path is not None:
+        root = Path(path).expanduser().resolve()
+        src = next((d for d in (root / "src", root) if (d / "edaloop" / "__init__.py").is_file()), None)
+        if src is None:
+            raise EdaloopMissing(f"--edaloop {path}: no edaloop package there (looked for {root}/src/edaloop and {root}/edaloop)")
+        if str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+    try:
+        import edaloop
+        import edaloop.placement
+        import edaloop.scripts.kicad_pcb
+    except ModuleNotFoundError as e:
+        if e.name and e.name.split(".")[0] != "edaloop":
+            raise EdaloopMissing(f"edaloop was found but its dependency {e.name!r} wasn't: install edaloop's dependencies "
+                                 f"in this environment (pip install -e /path/to/edaloop)") from e
+        raise EdaloopMissing("refine needs edaloop's placement critic, and edaloop isn't importable. Pass --edaloop "
+                             "/path/to/edaloop (the repository or its src), install it (pip install -e /path/to/edaloop, "
+                             "or pip install 'edaroute[refine]'), or put its src on PYTHONPATH") from e
+    return Path(edaloop.__file__).parent
 
 
 # ------------------------------------------------------------------------------------------------ the critic, in a worker
@@ -265,12 +298,14 @@ def settle_zones(path: Path, mode: str = "refill", strip_routing: bool = False, 
 
 def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | None = None, budget_s: float = 600.0,
            passes: int = 10, workers: int | None = None, strip_routing: bool = False, zones: str = "refill",
-           log=print) -> dict:
+           edaloop: str | Path | None = None, log=print) -> dict:
     """Refine `board_path` and write `out_path`. `fixed` is a regex of references to hold still, as well as locked
     footprints. `zones` says what happens to zone fills made before the moves (see `settle_zones`). Returns the start
-    and end costs and metrics, each kept move, and what was done to the zone fills."""
+    and end costs and metrics, each kept move, and what was done to the zone fills. `edaloop` is where to find edaloop,
+    if Python can't already (see `use_edaloop`)."""
     if zones not in ZONE_MODES:
         raise ValueError(f"zone mode {zones!r}: one of {', '.join(ZONE_MODES)}")
+    use_edaloop(edaloop)
     board = kicad.read(board_path)
     held = {p.ref for p in board.parts if p.locked or (fixed and re.search(fixed, p.ref))}
     layout = Layout(board, held)

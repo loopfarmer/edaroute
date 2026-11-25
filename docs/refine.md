@@ -3,11 +3,11 @@
 `edaroute refine` improves a placed KiCad board by local moves, each kept only if edaloop's placement critic scores the board better. It works on the board as KiCad has it, so the critic judges exactly what will be routed.
 
 ```bash
-PYTHONPATH=/path/to/edaloop/src .venv/bin/edaroute refine board.kicad_pcb chains.yaml refined.kicad_pcb \
-    --fixed '^J' --budget 600 [--zones refill|strip|keep] [--strip-routing]
+.venv/bin/edaroute refine board.kicad_pcb chains.yaml refined.kicad_pcb \
+    --edaloop /path/to/edaloop --fixed '^J' --budget 600 [--zones refill|strip|keep] [--strip-routing]
 ```
 
-It needs edaloop's placement critic (`edaloop.placement`) importable. It writes `refined.kicad_pcb`, plus `refined.kicad_pcb.refine.json` with the start and end costs and metrics, and every move it kept.
+It needs edaloop's placement critic (`edaloop.placement`). Either install edaloop into the same environment (`pip install -e /path/to/edaloop`, or the `refine` extra, `pip install 'edaroute[refine]'`), put its `src` on `PYTHONPATH`, or name its repository (or `src`) with `--edaloop PATH`. Without it, refine stops before doing anything and says so, with exit code 2. It writes `refined.kicad_pcb`, plus `refined.kicad_pcb.refine.json` with the start and end costs and metrics, and every move it kept.
 
 ## How it searches
 

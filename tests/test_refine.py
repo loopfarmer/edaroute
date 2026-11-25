@@ -111,3 +111,54 @@ def test_refill_clears_the_stale_fills_clearance_errors(tmp_path):
     r = refine.settle_zones(tmp_path / "b.kicad_pcb", "refill", log=lambda *_: None)
     assert r["fills"] == "refilled" and r["filled_polygons"] >= 1
     assert "clearance" not in _drc_types(tmp_path / "b.kicad_pcb")
+
+
+# ------------------------------------------------------------------------------------------------ R2: finding edaloop
+
+def _run(args, tmp_path):
+    """Run Python in a fresh process without PYTHONPATH, so edaloop is found only where the code under test puts it."""
+    import os
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    return subprocess.run([sys.executable, *args], check=False, capture_output=True, text=True, env=env, cwd=tmp_path)
+
+
+def _fake_edaloop(root):
+    for f in ("src/edaloop/__init__.py", "src/edaloop/placement.py", "src/edaloop/scripts/__init__.py", "src/edaloop/scripts/kicad_pcb.py"):
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_text("")
+    return root
+
+
+def test_without_edaloop_refine_says_how_to_fix_it(tmp_path):
+    if _run(["-c", "import edaloop"], tmp_path).returncode == 0:
+        pytest.skip("edaloop is installed in this environment")
+    (tmp_path / "b.kicad_pcb").write_text(BOARD)
+    (tmp_path / "chains.yaml").write_text("chains:\n  - {net: RF1, entry: J1.2, exit: U1.1}\n")
+    r = _run(["-m", "edaroute.cli", "refine", "b.kicad_pcb", "chains.yaml", "out.kicad_pcb"], tmp_path)
+    assert r.returncode == 2 and "Traceback" not in r.stderr
+    assert "--edaloop" in r.stderr and "isn't importable" in r.stderr
+    assert not (tmp_path / "out.kicad_pcb").exists()
+
+
+def test_edaloop_path_that_isnt_one(tmp_path):
+    with pytest.raises(refine.EdaloopMissing, match="no edaloop package there"):
+        refine.use_edaloop(tmp_path)
+
+
+def test_edaloop_path_puts_its_src_on_the_import_path(tmp_path):
+    repo = _fake_edaloop(tmp_path / "edaloop-repo")
+    code = (f"from edaroute import refine; p = refine.use_edaloop({str(repo)!r}); "
+            f"assert str(p) == {str((repo / 'src' / 'edaloop').resolve())!r}, p; print('ok')")
+    r = _run(["-c", code], tmp_path)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr
+    r = _run(["-c", code.replace(repr(str(repo)), repr(str(repo / "src")), 1)], tmp_path)     # the src dir works too
+    assert r.returncode == 0, r.stderr
+
+
+def test_edaloop_missing_a_dependency_is_named(tmp_path):
+    repo = _fake_edaloop(tmp_path / "edaloop-repo")
+    (repo / "src/edaloop/placement.py").write_text("import no_such_dependency_xyz\n")
+    r = _run(["-c", f"from edaroute import refine; refine.use_edaloop({str(repo)!r})"], tmp_path)
+    assert "no_such_dependency_xyz" in r.stderr and "EdaloopMissing" in r.stderr

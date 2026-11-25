@@ -9,6 +9,18 @@
 
 It needs edaloop's placement critic (`edaloop.placement`). Either install edaloop into the same environment (`pip install -e /path/to/edaloop`, or the `refine` extra, `pip install 'edaroute[refine]'`), put its `src` on `PYTHONPATH`, or name its repository (or `src`) with `--edaloop PATH`. Without it, refine stops before doing anything and says so, with exit code 2. It writes `refined.kicad_pcb`, plus `refined.kicad_pcb.refine.json` with the start and end costs and metrics, and every move it kept.
 
+## The report
+
+`refined.kicad_pcb.refine.json` holds:
+- `start_cost`, `start`: the critic's cost and metrics on the board as given; `cost`, `metrics`: on the refined board.
+- `kept`: every move kept, in order. Each has its `pass`, its `kind` (`nudge`, `turn` or `swap`), `cost_before` and `cost_after`, and its `parts`: for each part it changed, `ref`, `dx` and `dy` (mm, how far the part's outline centre moved, on the board's axes, y down), `rotation` (degrees counter-clockwise seen from the top, about that centre), and where the part ended up, `x`, `y` and `quarter_turns` from its original rotation.
+- `moved` and `placements`: the parts that moved, and where each ended up.
+- `zones`: what was done to the zone fills (below). `seconds`: how long it took.
+
+The costs chain: the first move's `cost_before` is `start_cost`, each move's `cost_after` is the next one's `cost_before`, and the last one's is `cost`. The log names each move the same way (`pass 1: C9 nudge (+0.5, +0) mm: cost 20.4 -> 19.4`).
+
+**Replaying a run.** `edaroute replay board.kicad_pcb refined.kicad_pcb.refine.json replayed.kicad_pcb` applies the kept moves to the board, one by one from its own placement, and writes the same board refine did, without running the critic. It stops if a move doesn't land where the report says, which means it's not the board that was refined.
+
 ## How it searches
 
 Each pass takes the parts the critic's findings name, costliest kind of finding first: blocked RF hops, then hops over their floor, then escapes. An RF finding names its net, and all of that net's parts count; an escape finding names its parts. For each part it tries:

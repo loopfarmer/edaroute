@@ -47,7 +47,17 @@ def main(argv=None) -> int:
                          "is missing or fails), strip them, or keep them stale")
     rf.add_argument("--edaloop", type=Path, metavar="PATH",
                     help="the edaloop repository (or its src) to take the placement critic from, if it isn't installed")
+    rp = sub.add_parser("replay", help="apply the moves a refine report kept to the board it refined")
+    rp.add_argument("board", type=Path)
+    rp.add_argument("report", type=Path, help="the *.refine.json refine wrote")
+    rp.add_argument("out", type=Path, help="the .kicad_pcb to write")
+    rp.add_argument("--strip-routing", action="store_true", help="remove tracks, vias and zone fills from the output")
+    rp.add_argument("--zones", choices=["refill", "strip", "keep"], default="refill", help="zone fills, as for refine")
     args = ap.parse_args(argv)
+    if args.cmd == "replay":
+        from . import refine
+        refine.replay(args.board, json.loads(args.report.read_text()), args.out, args.strip_routing, args.zones)
+        return 0
     if args.cmd == "refine":
         from . import refine
         try:

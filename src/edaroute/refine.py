@@ -229,6 +229,61 @@ def named_parts(findings, board, parts: set[str]) -> list[str]:
     return order
 
 
+# ------------------------------------------------------------------------------------------------ the move log
+
+def describe_move(before: dict, after: dict, centre0: dict, n_pass: int, cost_before: float, cost_after: float) -> dict:
+    """One kept move, for the report: each part it changed, how far its outline's centre moved (dx, dy in mm, the
+    board's axes, y down) and how far it turned (degrees counter-clockwise seen from the top, about that centre), and
+    where it ended up. Applying the dx, dy and rotation of each kept move in turn, from the board's own placement,
+    replays the run (`replay_state`)."""
+    parts = []
+    for ref in sorted(r for r in after if after[r] != before.get(r)):
+        x0, y0, k0 = before[ref] if ref in before else (*centre0[ref], 0)
+        x1, y1, k1 = after[ref]
+        parts.append({"ref": ref, "dx": round(x1 - x0, 6), "dy": round(y1 - y0, 6), "rotation": 90 * ((k1 - k0) % 4),
+                      "x": round(x1, 6), "y": round(y1, 6), "quarter_turns": k1 % 4})
+    kind = "swap" if len(parts) > 1 else "turn" if parts and parts[0]["rotation"] else "nudge"
+    return {"pass": n_pass, "kind": kind, "parts": parts, "cost_before": cost_before, "cost_after": cost_after}
+
+
+def move_text(move: dict) -> str:
+    if move["kind"] == "swap":
+        return f"swap {' <-> '.join(p['ref'] for p in move['parts'])}"
+    p = move["parts"][0]
+    if move["kind"] == "turn":
+        return f"{p['ref']} turn {p['rotation']}"
+    return f"{p['ref']} nudge ({p['dx']:+g}, {p['dy']:+g}) mm"
+
+
+def placements(state: dict) -> dict:
+    """Where each moved part ended up: its outline's centre (mm, y down) and quarter turns from the board's own."""
+    return {r: {"x": round(x, 6), "y": round(y, 6), "quarter_turns": k % 4} for r, (x, y, k) in sorted(state.items())}
+
+
+def replay_state(board: kicad.Board, report: dict) -> dict:
+    """The move set a refine report's kept moves lead to, applied one by one from the board's own placement. Checks
+    each part lands where the report says that move left it."""
+    centre0 = {p.ref: _centre(p) for p in board.parts if p.pads}
+    state: dict = {}
+    for i, move in enumerate(report["kept"]):
+        for p in move["parts"]:
+            x0, y0, k0 = state[p["ref"]] if p["ref"] in state else (*centre0[p["ref"]], 0)
+            state[p["ref"]] = x0 + p["dx"], y0 + p["dy"], (k0 + round(p["rotation"] / 90)) % 4
+            x, y, k = state[p["ref"]]
+            if math.hypot(x - p["x"], y - p["y"]) > 1e-4 or k != p["quarter_turns"]:
+                raise ValueError(f"move {i + 1} ({p['ref']}) doesn't land where the report says: is this the board it refined?")
+    return state
+
+
+def replay(board_path: Path, report: dict, out_path: Path, strip_routing: bool = False, zones: str = "refill", log=print) -> dict:
+    """Write `out_path`: `board_path` with a refine report's kept moves applied, as refine wrote it."""
+    state = replay_state(kicad.read(board_path), report)
+    importer.place_parts(board_path, out_path, state, strip_routing=strip_routing)
+    zone_report = settle_zones(out_path, zones, strip_routing, log)
+    log(f"replayed {len(report['kept'])} moves, {len(state)} parts moved; wrote {out_path}")
+    return {"moved": sorted(state), "placements": placements(state), "zones": zone_report}
+
+
 # ------------------------------------------------------------------------------------------------ zone fills
 
 ZONE_MODES = ("refill", "strip", "keep")
@@ -332,9 +387,9 @@ def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | Non
                 scores = pool.map(_score, cands)
                 best = min(range(len(cands)), key=scores.__getitem__)
                 if scores[best] < cost - 1e-6:
-                    changed = sorted(r for r in cands[best] if cands[best][r] != state.get(r))
-                    log(f"pass {n + 1}: {'+'.join(changed)}: cost {cost:.1f} -> {scores[best]:.1f}")
-                    kept.append({"parts": changed, "cost": scores[best]})
+                    move = describe_move(state, cands[best], layout.centre0, n + 1, cost, scores[best])
+                    log(f"pass {n + 1}: {move_text(move)}: cost {cost:.1f} -> {scores[best]:.1f}")
+                    kept.append(move)
                     state, cost, improved = cands[best], scores[best], True
             cost, metrics, findings = _score(state, full=True)
             if not improved or time.time() - t0 > budget_s:
@@ -343,5 +398,5 @@ def refine(board_path: Path, chains_path: Path, out_path: Path, fixed: str | Non
     zone_report = settle_zones(out_path, zones, strip_routing, log)
     log(f"end: cost {start[0]:.1f} -> {cost:.1f} in {time.time() - t0:.0f} s, {len(state)} parts moved; wrote {out_path}")
     return {"start_cost": start[0], "cost": cost, "start": start[1], "metrics": metrics, "moved": sorted(state),
-            "kept": kept, "zones": zone_report, "seconds": round(time.time() - t0)}
+            "kept": kept, "placements": placements(state), "zones": zone_report, "seconds": round(time.time() - t0)}
 

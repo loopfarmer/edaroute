@@ -1,4 +1,5 @@
 """refine: its moves and legality, and that a move written to KiCad lands where the critic saw it."""
+import json
 import math
 
 import pytest
@@ -6,6 +7,15 @@ import pytest
 from edaroute import importer, kicad, refine
 
 from .test_export import BOARD
+
+
+def _edaloop():
+    """Where to find edaloop for the tests that run its critic: importable already, or $EDALOOP (its repository)."""
+    import os
+    try:
+        refine.use_edaloop(os.environ.get("EDALOOP"))
+    except refine.EdaloopMissing:
+        pytest.skip("edaloop not importable (set EDALOOP to its repository)")
 
 
 def _layout(tmp_path):
@@ -35,7 +45,7 @@ def test_legality(tmp_path):
 
 
 def test_a_written_move_lands_where_the_critic_saw_it(tmp_path):
-    pytest.importorskip("edaloop")
+    _edaloop()
     (tmp_path / "b.kicad_pcb").write_text(BOARD)
     (tmp_path / "chains.yaml").write_text("chains:\n  - {net: RF1, entry: J1.2, exit: U1.1}\n")
     refine._init(str(tmp_path / "b.kicad_pcb"), str(tmp_path / "chains.yaml"))
@@ -69,7 +79,6 @@ STALE_FILL = """(kicad_pcb (version 20240108) (generator "pcbnew")
 
 
 def _drc_types(path):
-    import json
     import subprocess
     out = path.with_suffix(".drc.json")
     subprocess.run([refine.kicad_cli(), "pcb", "drc", "--format", "json", "-o", str(out), str(path)], capture_output=True, check=True)
@@ -162,3 +171,71 @@ def test_edaloop_missing_a_dependency_is_named(tmp_path):
     (repo / "src/edaloop/placement.py").write_text("import no_such_dependency_xyz\n")
     r = _run(["-c", f"from edaroute import refine; refine.use_edaloop({str(repo)!r})"], tmp_path)
     assert "no_such_dependency_xyz" in r.stderr and "EdaloopMissing" in r.stderr
+
+
+# ------------------------------------------------------------------------------------------------ R3: the move log
+
+def test_each_kept_move_is_described(tmp_path):
+    _, layout = _layout(tmp_path)
+    c0 = layout.centre0
+    ux, uy = c0["U1"]
+    nudge = refine.describe_move({}, {"U1": (ux + 0.5, uy, 0)}, c0, 1, 20.4, 19.4)
+    assert nudge == {"pass": 1, "kind": "nudge", "cost_before": 20.4, "cost_after": 19.4, "parts": [
+        {"ref": "U1", "dx": 0.5, "dy": 0.0, "rotation": 0, "x": round(ux + 0.5, 6), "y": round(uy, 6), "quarter_turns": 0}]}
+    turn = refine.describe_move({"U1": (ux + 0.5, uy, 0)}, {"U1": (ux + 0.5, uy, 3)}, c0, 2, 19.4, 18.0)
+    assert turn["kind"] == "turn" and turn["parts"][0]["rotation"] == 270 and turn["parts"][0]["dx"] == 0
+    a, b = (1.0, 2.0, 1), (5.0, 2.0, 0)
+    swap = refine.describe_move({"C1": a, "C2": b}, {"C1": (5.0, 2.0, 1), "C2": (1.0, 2.0, 0)}, c0, 3, 18.0, 17.0)
+    assert swap["kind"] == "swap" and [(p["ref"], p["dx"], p["rotation"]) for p in swap["parts"]] == [("C1", 4.0, 0), ("C2", -4.0, 0)]
+    assert refine.move_text(nudge) == "U1 nudge (+0.5, +0) mm" and refine.move_text(swap) == "swap C1 <-> C2"
+
+
+def test_replaying_the_kept_moves_reproduces_the_board(tmp_path):
+    board, layout = _layout(tmp_path)
+    c0 = layout.centre0
+    steps = [{"U1": (c0["U1"][0] + 1, c0["U1"][1], 0)},
+             {"U1": (c0["U1"][0] + 1, c0["U1"][1], 1)},
+             {"U1": (c0["U1"][0] + 1, c0["U1"][1] - 0.25, 1), "R1": (c0["R1"][0], c0["R1"][1] + 2, 2)}]
+    kept, state = [], {}
+    for i, after in enumerate(steps):
+        after = {**state, **after}
+        kept.append(refine.describe_move(state, after, c0, 1, 10.0 - i, 9.0 - i))
+        state = after
+    report = {"kept": kept, "placements": refine.placements(state)}
+    report = json.loads(json.dumps(report))                                       # as read back from the .refine.json
+    got = refine.replay_state(board, report)
+    assert got.keys() == state.keys()
+    for r in state:
+        assert math.dist(got[r][:2], state[r][:2]) < 1e-6 and got[r][2] == state[r][2]
+        assert (report["placements"][r]["x"], report["placements"][r]["quarter_turns"]) == (round(state[r][0], 6), state[r][2])
+    importer.place_parts(tmp_path / "b.kicad_pcb", tmp_path / "direct.kicad_pcb", state, strip_routing=False)
+    refine.replay(tmp_path / "b.kicad_pcb", report, tmp_path / "replayed.kicad_pcb", log=lambda *_: None)
+    assert (tmp_path / "replayed.kicad_pcb").read_text() == (tmp_path / "direct.kicad_pcb").read_text()
+
+
+def test_replay_on_the_wrong_board_says_so(tmp_path):
+    board, layout = _layout(tmp_path)
+    c0 = layout.centre0
+    move = refine.describe_move({}, {"U1": (c0["U1"][0] + 1, c0["U1"][1], 0)}, c0, 1, 2.0, 1.0)
+    move["parts"][0]["x"] += 3                                                       # as if U1 started elsewhere
+    with pytest.raises(ValueError, match="board it refined"):
+        refine.replay_state(board, {"kept": [move]})
+
+
+def test_a_real_refine_records_moves_that_replay_to_its_output(tmp_path):
+    _edaloop()
+    (tmp_path / "b.kicad_pcb").write_text(BOARD)
+    (tmp_path / "chains.yaml").write_text("chains:\n  - {net: RF1, entry: J1.2, exit: U1.1}\n")
+    r = refine.refine(tmp_path / "b.kicad_pcb", tmp_path / "chains.yaml", tmp_path / "out.kicad_pcb", budget_s=60, workers=2,
+                      log=lambda *_: None)
+    r = json.loads(json.dumps(r, default=str))
+    assert r["kept"], "the tiny board has moves worth keeping"
+    assert r["kept"][0]["cost_before"] == r["start_cost"] and r["kept"][-1]["cost_after"] == r["cost"]
+    for a, b in zip(r["kept"], r["kept"][1:]):
+        assert b["cost_before"] == a["cost_after"] and a["cost_after"] < a["cost_before"]
+    for m in r["kept"]:
+        assert m["kind"] in ("nudge", "turn", "swap")
+        assert all(set(p) == {"ref", "dx", "dy", "rotation", "x", "y", "quarter_turns"} for p in m["parts"])
+    assert sorted(r["placements"]) == r["moved"]
+    refine.replay(tmp_path / "b.kicad_pcb", r, tmp_path / "replayed.kicad_pcb", log=lambda *_: None)
+    assert (tmp_path / "replayed.kicad_pcb").read_text() == (tmp_path / "out.kicad_pcb").read_text()

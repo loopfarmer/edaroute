@@ -54,6 +54,26 @@ def kid(node, tag):
     return g[0] if g else None
 
 
+def pose(fp) -> tuple[float, float, float]:
+    """A footprint's origin and rotation in degrees, as edaloop's scripts/kicad_pcb.footprint_pose reads it.
+
+    KiCad 10 writes (at x y rot); KiCad 11 (file version 20261031) writes (transform (translate x y) (rotate rot)
+    (scale 1 1)), a flipped footprint still at scale 1 1 with its local coordinates already flipped. A scale or a part
+    of a transform this doesn't know is refused, since applying it wrongly would put every pad somewhere else."""
+    at = kid(fp, "at")
+    if at is not None:
+        return float(at[1]), float(at[2]), float(at[3]) if len(at) > 3 else 0.0
+    tr = kid(fp, "transform")
+    if tr is None:
+        raise ValueError("a footprint with neither (at ...) nor (transform ...)")
+    other = [c[0] for c in tr[1:] if isinstance(c, list) and c[0] not in ("translate", "rotate", "scale")]
+    scale = kid(tr, "scale")
+    if other or (scale is not None and (float(scale[1]), float(scale[2])) != (1.0, 1.0)):
+        raise ValueError(f"a footprint transform this reader can't apply: {other or ['scale', scale[1], scale[2]]}")
+    move, turn = kid(tr, "translate"), kid(tr, "rotate")
+    return (float(move[1]) if move else 0.0, float(move[2]) if move else 0.0, float(turn[1]) if turn else 0.0)
+
+
 def place(fx: float, fy: float, frot_deg: float, px: float, py: float) -> tuple[float, float]:
     """A footprint-local point's board position (edaloop's transform)."""
     t = math.radians(frot_deg)
@@ -134,9 +154,7 @@ def read(path: Path) -> Board:
     root, _ = sexp(Path(path).read_text())
     parts, seen = [], {}
     for fp in kids(root, "footprint"):
-        at = kid(fp, "at")
-        fx, fy = float(at[1]), float(at[2])
-        frot = float(at[3]) if len(at) > 3 else 0.0
+        fx, fy, frot = pose(fp)
         ref = ""
         for pr in kids(fp, "property"):
             if len(pr) > 2 and pr[1] == "Reference":

@@ -117,8 +117,7 @@ def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: 
             continue
         moved += 1
         turned += k != 0
-        at = next(c for c in fp[3] if c[0] == "at")
-        edits.append((at[1], at[2], f"(at {_fmt(nx)} {_fmt(ny)}{'' if rot == 0 else ' ' + _fmt(rot)})"))
+        edits += _pose_edits(fp, nx, ny, rot)
         if k:
             for child in fp[3]:
                 if child[0] in ("pad", "property", "fp_text"):
@@ -144,6 +143,22 @@ def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: 
         out = out[:a] + new + out[b:]
     Path(out_path).write_text(out)
     return {"moved": moved, "turned": turned, "stripped": stripped, "out": str(out_path)}
+
+
+def _pose_edits(fp, x: float, y: float, rot: float) -> list[tuple[int, int, str]]:
+    """The edits that give a footprint a new origin and rotation, in the form its file already uses: (at ...) up to
+    KiCad 10, and the (translate ...) and (rotate ...) of KiCad 11's (transform ...). kicad.pose has already refused a
+    transform it can't read, so the one here has only those and a unit scale."""
+    at = next((c for c in fp[3] if c[0] == "at"), None)
+    if at is not None:
+        return [(at[1], at[2], f"(at {_fmt(x)} {_fmt(y)}{'' if rot == 0 else ' ' + _fmt(rot)})")]
+    tr = next(c for c in fp[3] if c[0] == "transform")
+    move = next((c for c in tr[3] if c[0] == "translate"), None)
+    turn = next((c for c in tr[3] if c[0] == "rotate"), None)
+    if move is None or turn is None:
+        # KiCad writes both; one left out would mean adding a node, which this file-preserving writer doesn't do.
+        raise ValueError("a footprint transform without both (translate ...) and (rotate ...)")
+    return [(move[1], move[2], f"(translate {_fmt(x)} {_fmt(y)})"), (turn[1], turn[2], f"(rotate {_fmt(rot)})")]
 
 
 def _whole_line(s: str, a: int, b: int) -> tuple[int, int, str]:

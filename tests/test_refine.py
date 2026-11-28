@@ -234,7 +234,7 @@ def test_a_real_refine_records_moves_that_replay_to_its_output(tmp_path):
     for a, b in zip(r["kept"], r["kept"][1:]):
         assert b["cost_before"] == a["cost_after"] and a["cost_after"] < a["cost_before"]
     for m in r["kept"]:
-        assert m["kind"] in ("nudge", "turn", "swap")
+        assert m["kind"] in ("nudge", "turn", "swap", "group_nudge")
         assert all(set(p) == {"ref", "dx", "dy", "rotation", "x", "y", "quarter_turns"} for p in m["parts"])
     assert sorted(r["placements"]) == r["moved"]
     refine.replay(tmp_path / "b.kicad_pcb", r, tmp_path / "replayed.kicad_pcb", log=lambda *_: None)
@@ -278,3 +278,30 @@ def test_cli_parses_with_and_without_chains(tmp_path, monkeypatch):
     assert (tmp_path / "c.yaml").read_text() == "chains: []\n"
     (tmp_path / "chains_b.yaml").unlink()
     assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), str(tmp_path / "o.kicad_pcb")]) == 2
+    # -o/--output and --chains flags also work alongside positional form.
+    assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), "--chains", str(tmp_path / "c.yaml"), "-o", str(tmp_path / "o2.kicad_pcb")]) == 0
+    assert seen["chains"] == tmp_path / "c.yaml" and seen["out"] == tmp_path / "o2.kicad_pcb"
+
+
+def test_group_candidates_and_chain_groups_and_kicad_cli_from_edaloop(tmp_path, monkeypatch):
+    from edaroute import cli
+    (tmp_path / "b.kicad_pcb").write_text(BOARD)
+    board = kicad.read(tmp_path / "b.kicad_pcb")
+    groups = refine._chain_groups([("RF1", ("U1", "1"), ("R1", "1")), ("RF2", ("R1", "2"), ("J1", "1"))], {"U1", "R1"})
+    assert groups == [["R1", "U1"]]
+    layout = refine.Layout(board, {"J1"})
+    cands = layout.group_candidates(groups[0], {})
+    assert len(cands) == len(refine.GROUP_NUDGES)
+    move = refine.describe_move({}, cands[0], layout.centre0, 1, 10.0, 8.0)
+    assert move["kind"] == "group_nudge" and "group [R1, U1]" in refine.move_text(move)
+    replayed = refine.replay_state(board, {"kept": [move]})
+    assert replayed.keys() == {"R1", "U1"}
+    _ = cli  # keep unused check clean
+
+
+def test_kicad_cli_resolves_through_edaloop_toolchain(monkeypatch, tmp_path):
+    fake_cli = tmp_path / "k11-cli"
+    fake_cli.write_text("")
+    monkeypatch.delenv("KICAD_CLI", raising=False)
+    monkeypatch.setattr("edaloop.toolchain.paths", lambda: {"kicad_cli": str(fake_cli)})
+    assert refine.kicad_cli() == str(fake_cli)

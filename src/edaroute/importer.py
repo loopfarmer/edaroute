@@ -122,11 +122,18 @@ def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: 
             for child in fp[3]:
                 if child[0] in ("pad", "property", "fp_text"):
                     cat = next((c for c in child[3] if c[0] == "at"), None)
-                    if cat is None:
+                    if cat is not None:
+                        a = _atoms(text, cat)
+                        ang = (float(a[2]) if len(a) > 2 else 0.0) + theta
+                        edits.append((cat[1], cat[2], f"(at {a[0]} {a[1]} {_fmt(ang % 360)})"))
                         continue
-                    a = _atoms(text, cat)
-                    ang = (float(a[2]) if len(a) > 2 else 0.0) + theta
-                    edits.append((cat[1], cat[2], f"(at {a[0]} {a[1]} {_fmt(ang % 360)})"))
+                    tr = next((c for c in child[3] if c[0] == "transform"), None)
+                    if tr is not None:
+                        turn = next((c for c in tr[3] if c[0] == "rotate"), None)
+                        if turn is not None:
+                            ta = _atoms(text, turn)
+                            ang = (float(ta[0]) if ta else 0.0) + theta
+                            edits.append((turn[1], turn[2], f"(rotate {_fmt(ang % 360)})"))
     stripped = {"segment": 0, "arc": 0, "via": 0, "filled_polygon": 0}
     if strip_routing or strip_fills:
         for child in root[3]:

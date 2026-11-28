@@ -32,6 +32,7 @@ from pathlib import Path
 from . import importer, kicad
 
 NUDGES = [(s * d, 0) for d in (0.25, 0.5, 1.0, 2.0) for s in (1, -1)] + [(0, s * d) for d in (0.25, 0.5, 1.0, 2.0) for s in (1, -1)]
+GROUP_NUDGES = [(s * d, 0) for d in (0.5, 1.0, 2.0) for s in (1, -1)] + [(0, s * d) for d in (0.5, 1.0, 2.0) for s in (1, -1)]
 SWAP_RADIUS_MM = 6.0
 SEARCH_CAP = 2_000_000          # cells one RF path search may expand before it counts as blocked
 
@@ -78,41 +79,8 @@ def use_edaloop(path: str | Path | None = None) -> Path:
 _W: dict = {}
 
 
-def _cap_search():
-    """Cap the critic's RF path search. A hop with no path otherwise searches its whole window three times over in
-    Python, which on a bad placement takes hours; one that hits the cap counts as blocked, as it most likely is."""
-    import heapq
-    import types
-
-    from edaloop import placement
-    if getattr(placement, "_edaroute_capped", False):
-        return
-    count = [0]
-
-    class Cap(Exception):
-        pass
-
-    def pop(h):
-        count[0] += 1
-        if count[0] > SEARCH_CAP:
-            raise Cap
-        return heapq.heappop(h)
-    placement.heapq = types.SimpleNamespace(heappush=heapq.heappush, heappop=pop, heapify=heapq.heapify)
-    path = placement._Grid.path
-
-    def capped(self, *a, **k):
-        count[0] = 0
-        try:
-            return path(self, *a, **k)
-        except Cap:
-            return None
-    placement._Grid.path = capped
-    placement._edaroute_capped = True
-
-
 def _init(board_path: str, chains_path: str):
     from edaloop.scripts.kicad_pcb import Board, load_chains
-    _cap_search()
     board = Board(board_path)
     _W["board"] = board
     _W["home"] = {id(p): (p.x, p.y, p.ang) for p in board.pads}
@@ -147,7 +115,7 @@ def _score(moves: dict, full: bool = False):
     from edaloop import placement
     _apply(moves)
     chains, width, net_width = _W["chains"]
-    c = placement.critique(_W["board"], chains, width, net_width)
+    c = placement.critique(_W["board"], chains, width, net_width, cfg={"search_cap": SEARCH_CAP})
     return (c.cost, c.metrics, c.findings) if full else c.cost
 
 
@@ -207,6 +175,45 @@ class Layout:
                 out.append({**moves, ref: (ox, oy, k), other: (cx, cy, ok)})
         return out
 
+    def group_candidates(self, group: list[str], moves: dict) -> list[dict]:
+        """Rigid-body translations of a coupled RF chain group so collinear hops shift together."""
+        base = {r: moves.get(r, (*self.centre0[r], 0)) for r in group if r in self.centre0}
+        if len(base) < 2:
+            return []
+        return [{**moves, **{r: (cx + dx, cy + dy, k) for r, (cx, cy, k) in base.items()}}
+                for dx, dy in GROUP_NUDGES]
+
+
+def _chain_groups(chains: list, movable: set[str]) -> list[list[str]]:
+    """Connected RF chain components among movable parts (size >= 2)."""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    by_net: dict[str, list[str]] = {}
+    for net, (ra, _), (rb, _) in chains:
+        for r in (ra, rb):
+            if r in movable:
+                parent.setdefault(r, r)
+                if r not in by_net.setdefault(net, []):
+                    by_net[net].append(r)
+    for refs in by_net.values():
+        for r in refs[1:]:
+            union(refs[0], r)
+    comps: dict[str, list[str]] = {}
+    for r in sorted(parent):
+        comps.setdefault(find(r), []).append(r)
+    return [g for g in comps.values() if len(g) >= 2]
+
 
 REF = re.compile(r"\b[A-Z]{1,3}\d+[A-Z]?\b")
 
@@ -242,11 +249,19 @@ def describe_move(before: dict, after: dict, centre0: dict, n_pass: int, cost_be
         x1, y1, k1 = after[ref]
         parts.append({"ref": ref, "dx": round(x1 - x0, 6), "dy": round(y1 - y0, 6), "rotation": 90 * ((k1 - k0) % 4),
                       "x": round(x1, 6), "y": round(y1, 6), "quarter_turns": k1 % 4})
-    kind = "swap" if len(parts) > 1 else "turn" if parts and parts[0]["rotation"] else "nudge"
+    same_shift = len(parts) > 1 and all(
+        p["rotation"] == 0 and abs(p["dx"] - parts[0]["dx"]) < 1e-6 and abs(p["dy"] - parts[0]["dy"]) < 1e-6
+        for p in parts
+    )
+    kind = "group_nudge" if same_shift else "swap" if len(parts) > 1 else "turn" if parts and parts[0]["rotation"] else "nudge"
     return {"pass": n_pass, "kind": kind, "parts": parts, "cost_before": cost_before, "cost_after": cost_after}
 
 
 def move_text(move: dict) -> str:
+    if move["kind"] == "group_nudge":
+        p = move["parts"][0]
+        refs = ", ".join(x["ref"] for x in move["parts"])
+        return f"group [{refs}] nudge ({p['dx']:+g}, {p['dy']:+g}) mm"
     if move["kind"] == "swap":
         return f"swap {' <-> '.join(p['ref'] for p in move['parts'])}"
     p = move["parts"][0]
@@ -290,9 +305,16 @@ ZONE_MODES = ("refill", "strip", "keep")
 
 
 def kicad_cli() -> str | None:
-    """kicad-cli: $KICAD_CLI, else on PATH, else in the macOS app bundle."""
+    """kicad-cli: $KICAD_CLI, else edaloop.toolchain's configured kicad_cli, else on PATH, else in the macOS app bundle."""
     if os.environ.get("KICAD_CLI"):
         return os.environ["KICAD_CLI"]
+    try:
+        from edaloop import toolchain as _tc
+        tc_cli = _tc.paths().get("kicad_cli")
+        if tc_cli and (Path(tc_cli).exists() or shutil.which(tc_cli)):
+            return shutil.which(tc_cli) or tc_cli
+    except ImportError:
+        pass
     found = shutil.which("kicad-cli")
     if found:
         return found
@@ -344,6 +366,8 @@ def settle_zones(path: Path, mode: str = "refill", strip_routing: bool = False, 
                 log(f"zones: {zones} refilled by KiCad ({fills} filled polygons)")
                 return {"zones": zones, "fills": "refilled", "filled_polygons": fills}
             why = f"kicad-cli failed to refill: {detail[0]}"
+            if "(transform" in Path(path).read_text(errors="replace"):
+                why += " (KiCad 11 (transform ...) boards require KiCad 11 kicad-cli)"
     importer.place_parts(path, path, {}, strip_routing=False, strip_fills=True)
     log(f"zones: {zones} fills stripped ({why}); KiCad refills them on open, or DRC with --refill-zones")
     return {"zones": zones, "fills": "stripped", "why": why}
@@ -396,6 +420,7 @@ def refine(board_path: Path, chains_path: Path | None, out_path: Path, fixed: st
         start = (cost, metrics)
         log(f"start: cost {cost:.1f}, {len(findings)} findings")
         kept = []
+        rf_groups = _chain_groups(_W["chains"][0], movable)
         for n in range(passes):
             improved = False
             for ref in named_parts(findings, _W["board"], movable):
@@ -413,6 +438,27 @@ def refine(board_path: Path, chains_path: Path | None, out_path: Path, fixed: st
                     kept.append(move)
                     state, cost, improved = cands[best], scores[best], True
             cost, metrics, findings = _score(state, full=True)
+            rf_findings = [f for f in findings if f[0].startswith("placement:rf:")]
+            if rf_findings and rf_groups:
+                touched = set(named_parts(rf_findings, _W["board"], movable))
+                for group in rf_groups:
+                    if time.time() - t0 > budget_s:
+                        break
+                    if not touched.intersection(group):
+                        continue
+                    gcands = [c for c in layout.group_candidates(group, state)
+                              if layout.legal([r for r in c if c[r] != state.get(r)], c, before)]
+                    if not gcands:
+                        continue
+                    gscores = pool.map(_score, gcands)
+                    gbest = min(range(len(gcands)), key=gscores.__getitem__)
+                    if gscores[gbest] < cost - 1e-6:
+                        move = describe_move(state, gcands[gbest], layout.centre0, n + 1, cost, gscores[gbest])
+                        log(f"pass {n + 1}: {move_text(move)}: cost {cost:.1f} -> {gscores[gbest]:.1f}")
+                        kept.append(move)
+                        state, cost, improved = gcands[gbest], gscores[gbest], True
+                        cost, metrics, findings = _score(state, full=True)
+                        touched = set(named_parts([f for f in findings if f[0].startswith("placement:rf:")], _W["board"], movable))
             if not improved or time.time() - t0 > budget_s:
                 break
     importer.place_parts(board_path, out_path, state, strip_routing=strip_routing)

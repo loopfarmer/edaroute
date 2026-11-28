@@ -150,6 +150,22 @@ def _points(item) -> list[tuple[float, float]]:
     return pts
 
 
+def _pad_pose(pd) -> tuple[float, float, float]:
+    """A pad's footprint-local (x, y) and board-frame angle from `(at ...)` or KiCad 11 `(transform ...)`."""
+    pat = kid(pd, "at")
+    if pat is not None:
+        return float(pat[1]), float(pat[2]), float(pat[3]) if len(pat) > 3 else 0.0
+    tr = kid(pd, "transform")
+    if tr is None:
+        raise ValueError("a pad with neither (at ...) nor (transform ...)")
+    other = [c[0] for c in tr[1:] if isinstance(c, list) and c[0] not in ("translate", "rotate", "scale")]
+    scale = kid(tr, "scale")
+    if other or (scale is not None and (float(scale[1]), float(scale[2])) != (1.0, 1.0)):
+        raise ValueError(f"a pad transform this reader can't apply: {other or ['scale', scale[1], scale[2]]}")
+    move, turn = kid(tr, "translate"), kid(tr, "rotate")
+    return (float(move[1]) if move else 0.0, float(move[2]) if move else 0.0, float(turn[1]) if turn else 0.0)
+
+
 def read(path: Path) -> Board:
     root, _ = sexp(Path(path).read_text())
     parts, seen = [], {}
@@ -170,12 +186,12 @@ def read(path: Path) -> Board:
         locked = bool(kids(fp, "locked")) or "locked" in fp
         part = Part(ref, "bottom" if layer.startswith("B.") else "top", fx, fy, frot, locked, footprint=str(fp[1]))
         for pd in kids(fp, "pad"):
-            pat = kid(pd, "at")
-            ax, ay = place(fx, fy, frot, float(pat[1]), float(pat[2]))
+            px, py, pang = _pad_pose(pd)
+            ax, ay = place(fx, fy, frot, px, py)
             sz = kid(pd, "size")
             nk = kid(pd, "net")
             part.pads.append(Pad(str(pd[1]), ax, ay, float(sz[1]) / 2, float(sz[2]) / 2,
-                                 float(pat[3]) if len(pat) > 3 else 0.0, nk[-1] if nk and len(nk) > 1 else ""))
+                                 pang, nk[-1] if nk and len(nk) > 1 else ""))
         crt = "B.CrtYd" if part.side == "bottom" else "F.CrtYd"
         for item in fp:
             if isinstance(item, list) and item and item[0].startswith("fp_") and (kid(item, "layer") or ["", ""])[1] == crt:

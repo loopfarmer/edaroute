@@ -37,7 +37,9 @@ def main(argv=None) -> int:
     rf.add_argument("board", type=Path)
     rf.add_argument("chains", type=Path, nargs="?",
                     help="edaloop chain spec (YAML); default chains_<name>.yaml beside <name>.kicad_pcb, as edaloop build writes it")
-    rf.add_argument("out", type=Path, help="the .kicad_pcb to write")
+    rf.add_argument("out", type=Path, nargs="?", help="the .kicad_pcb to write (or pass -o/--output)")
+    rf.add_argument("-o", "--output", dest="output_opt", type=Path, help="the .kicad_pcb to write")
+    rf.add_argument("--chains", dest="chains_opt", type=Path, help="edaloop chain spec (YAML)")
     rf.add_argument("--fixed", help="regex of references to hold still, as well as locked footprints")
     rf.add_argument("--budget", type=float, default=600, help="seconds to search (default 600)")
     rf.add_argument("--passes", type=int, default=10)
@@ -61,15 +63,28 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "refine":
         from . import refine
-        if args.out.suffix != ".kicad_pcb":
-            print(f"edaroute refine: the output {args.out} isn't a .kicad_pcb (usage: refine BOARD [CHAINS] OUT)", file=sys.stderr)
+        if args.output_opt is not None:
+            out_path = args.output_opt
+            chains_arg = args.chains_opt or args.chains
+        elif args.out is not None:
+            out_path = args.out
+            chains_arg = args.chains_opt or args.chains
+        elif args.chains is not None:
+            out_path = args.chains
+            chains_arg = args.chains_opt
+        else:
+            print("edaroute refine: missing output .kicad_pcb path (pass -o OUT or positional OUT)", file=sys.stderr)
+            return 2
+        if out_path.suffix != ".kicad_pcb":
+            print(f"edaroute refine: the output {out_path} isn't a .kicad_pcb (usage: refine BOARD [CHAINS] [-o] OUT)", file=sys.stderr)
             return 2
         try:
             refine.use_edaloop(args.edaloop)
-            args.chains = refine.find_chains(args.board, args.chains)
+            args.chains = refine.find_chains(args.board, chains_arg)
         except (refine.EdaloopMissing, FileNotFoundError) as e:
             print(f"edaroute refine: {e}", file=sys.stderr)
             return 2
+        args.out = out_path
         r = refine.refine(args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing,
                           args.zones, args.edaloop)
         if args.out:

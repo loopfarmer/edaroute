@@ -102,22 +102,41 @@ def place_parts(board_path: Path, out_path: Path, targets: dict, strip_routing: 
     for fp, part in zip(fps, board.parts):        # kicad.read lists footprints in file order, refs deduplicated alike
         if part.ref not in targets:
             continue
-        cx, cy, k = targets[part.ref]
+        tgt = targets[part.ref]
+        cx, cy, k = tgt[0], tgt[1], tgt[2]
+        flipped = bool(tgt[3]) if len(tgt) > 3 else False
         k %= 4
         theta = 90.0 * k
         bx0, by0, bx1, by1 = part.box()
         c0x, c0y = (bx0 + bx1) / 2, (by0 + by1) / 2
         # the footprint origin turns with the part about its centre: counter-clockwise seen from the top, y down
         t = math.radians(theta)
-        dx, dy = part.x - c0x, part.y - c0y
+        dx, dy = part.x - c0x, (-part.y + 2 * c0y if flipped else part.y) - c0y
         nx = cx + dx * math.cos(t) + dy * math.sin(t)
         ny = cy - dx * math.sin(t) + dy * math.cos(t)
         rot = (part.rotation + theta) % 360
-        if k == 0 and math.hypot(nx - part.x, ny - part.y) < tolerance:
+        if not flipped and k == 0 and math.hypot(nx - part.x, ny - part.y) < tolerance:
             continue
         moved += 1
         turned += k != 0
         edits += _pose_edits(fp, nx, ny, rot)
+        if flipped:
+            lyr_node = next((c for c in fp[3] if c[0] == "layer"), None)
+            if lyr_node is not None:
+                orig_lyr = text[lyr_node[1]:lyr_node[2]]
+                swapped = orig_lyr.replace('"F.', '"__B_TMP__.').replace('"B.', '"F.').replace('"__B_TMP__.', '"B.')
+                edits.append((lyr_node[1], lyr_node[2], swapped))
+            for child in fp[3]:
+                if child[0] == "pad":
+                    p_lyrs = next((c for c in child[3] if c[0] == "layers"), None)
+                    if p_lyrs is not None:
+                        s_lyr = text[p_lyrs[1]:p_lyrs[2]]
+                        edits.append((p_lyrs[1], p_lyrs[2], s_lyr.replace('"F.', '"__B_TMP__.').replace('"B.', '"F.').replace('"__B_TMP__.', '"B.')))
+                    pat = next((c for c in child[3] if c[0] == "at"), None)
+                    if pat is not None and not k:
+                        a = _atoms(text, pat)
+                        ang_part = f" {a[2]}" if len(a) > 2 else ""
+                        edits.append((pat[1], pat[2], f"(at {a[0]} {_fmt(-float(a[1]))}{ang_part})"))
         if k:
             for child in fp[3]:
                 if child[0] in ("pad", "property", "fp_text"):

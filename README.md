@@ -43,6 +43,9 @@ LLM agents work at the edges of this loop, not in it: writing constraints and fl
 | `scripts/build_cypress_cpu.sh`, `scripts/run_cypress.sh` | Build Cypress CPU-only on macOS, and place one design with it |
 | `configs/cypress-cpu.json` | The placer settings: the PCB tuning space's defaults, CPU, 256 × 256 bins |
 | `scripts/fetch_third_party.sh` | Clones our Cypress fork at its pinned commit into `third_party/` (git ignores it) |
+| `src/edaroute/partition.py` | Hypergraph cluster partitioning (RF chains & bypass caps atomic) and region floorplanning (Step 3) |
+| `src/edaroute/coarse_route.py` | PathFinder negotiated-congestion coarse routing across priced region boundaries (Step 4) |
+| `src/edaroute/regional.py` | Parallel per-region routing and closed-loop PathFinder price negotiation (`edaroute region-route`, Step 5) |
 | `third_party/Cypress` | [loopfarmer/Cypress](https://github.com/loopfarmer/Cypress), our fork of NVlabs Cypress (Apache-2.0): GPU PCB placement on DREAMPlace, and its benchmark suites |
 
 ## Use
@@ -69,4 +72,4 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 
 Cypress comes from our fork, [loopfarmer/Cypress](https://github.com/loopfarmer/Cypress), which builds on PyTorch 2, Python 3.11+, NumPy 2 and macOS, CPU-only. `scripts/build_cypress_cpu.sh` builds it. `scripts/run_cypress.sh design.aux` places one design, and `edaroute score design.aux --pl placed.pl` compares the result with the design's own `.pl`. Cypress places `small-1` in about 4 s. Over five 8-thread runs, its wirelength came out 25–48 % below the benchmark's own placement. Runs repeat exactly only on one thread. `docs/cypress-cpu-build.md` has the steps and the first result. It rotates parts on CPU too, and the config turns rotation on. `run_cypress.sh` exits 2 when Cypress's placement fails, since Cypress itself then writes the design's own placement and exits 0.
 
-Steps 2 to 5 of the plan are still to do.
+Steps 2 to 5 now also have pure-Python implementations across `analytical.py`, `refine.py` (`parallel_tempering_refine`), `partition.py`, `coarse_route.py`, and `regional.py` (`edaroute region-route`).

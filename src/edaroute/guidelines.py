@@ -1,0 +1,308 @@
+"""Multi-stage, mixed-weighting placement guidelines and physical constraint specs for `edaroute refine`."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class MoatBarrier:
+    """Galvanic/RF isolation moat corridor: forbids non-barrier parts and locks barrier orientation."""
+    name: str
+    rect: tuple[float, float, float, float]   # (x0, y0, x1, y1) in mm
+    allowed_refs: tuple[str, ...] = ()
+
+    def is_allowed(self, ref: str) -> bool:
+        return any(re.search(pat, ref) for pat in self.allowed_refs)
+
+
+@dataclass
+class PlacementStage:
+    """One optimization stage with its own budget share, move operators, and mixed cost weights."""
+    name: str
+    budget_fraction: float = 1.0
+    passes: int | None = None
+    nudges: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0)
+    allow_turns: bool = True
+    allow_swaps: bool = True
+    allow_group_nudges: bool = True
+    focus: tuple[str, ...] = ()          # e.g. ("rf", "hsi", "limiter", "escape", "power", "thermal", "decoupling")
+    lock_classes: tuple[str, ...] = ()   # e.g. ("rf",) freezes RF chain parts during later stages
+    weights: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class PlacementGuidelines:
+    """Full constraint + multi-stage schedule passed into `refine()`."""
+    profile: str = "single_stage"
+    stages: list[PlacementStage] = field(default_factory=list)
+    locked_rotation: list[str] = field(default_factory=list)
+    fixed: list[str] = field(default_factory=list)
+    moat_barriers: list[MoatBarrier] = field(default_factory=list)
+    rigid_clusters: list[list[str]] = field(default_factory=list)
+    power_rails: list[dict] = field(default_factory=list)
+    part_watts: dict[str, float] = field(default_factory=dict)
+    hsi_pairs: list[dict] = field(default_factory=list)
+    analytical_seed: bool = False
+
+    def rotation_locked(self, ref: str) -> bool:
+        return any(re.search(pat, ref) for pat in self.locked_rotation) or any(
+            m.is_allowed(ref) for m in self.moat_barriers
+        )
+
+
+def build_profile(name: str) -> list[PlacementStage]:
+    """Return a copy of a built-in multi-stage placement profile."""
+    if name == "single_stage":
+        return [
+            PlacementStage(
+                name="single_stage",
+                budget_fraction=1.0,
+                nudges=(0.25, 0.5, 1.0, 2.0),
+                allow_turns=True,
+                allow_swaps=True,
+                allow_group_nudges=True,
+                weights={
+                    "rf_excess_mm": 1.0,
+                    "escape": 5.0,
+                    "rf_crossing": 0.2,
+                    "limiter_crossing": 5.0,
+                    "overflow": 2.0,
+                    "hsi_length_mm": 0.5,
+                    "hsi_skew_mm": 3.0,
+                    "power_ir_mm_a": 1.0,
+                    "thermal_crowding": 2.0,
+                    "decoupling_mm": 1.5,
+                },
+            )
+        ]
+    if name == "rf_hsi_power_default":
+        return [
+            PlacementStage(
+                name="rf_hsi_anchor",
+                budget_fraction=0.40,
+                nudges=(2.0, 1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=False,
+                allow_group_nudges=True,
+                focus=("rf", "hsi", "limiter"),
+                weights={
+                    "rf_excess_mm": 3.0,
+                    "hsi_length_mm": 2.0,
+                    "hsi_skew_mm": 5.0,
+                    "limiter_crossing": 8.0,
+                    "escape": 2.0,
+                    "rf_crossing": 0.1,
+                    "power_ir_mm_a": 0.3,
+                    "thermal_crowding": 0.5,
+                    "decoupling_mm": 0.5,
+                    "overflow": 0.5,
+                },
+            ),
+            PlacementStage(
+                name="power_thermal",
+                budget_fraction=0.30,
+                nudges=(2.0, 1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=True,
+                allow_group_nudges=True,
+                focus=("power", "thermal", "decoupling", "rf", "hsi"),
+                lock_classes=("rf",),
+                weights={
+                    "rf_excess_mm": 3.0,
+                    "hsi_length_mm": 1.5,
+                    "hsi_skew_mm": 5.0,
+                    "limiter_crossing": 7.0,
+                    "escape": 3.0,
+                    "rf_crossing": 0.2,
+                    "power_ir_mm_a": 2.5,
+                    "thermal_crowding": 3.0,
+                    "decoupling_mm": 2.0,
+                    "overflow": 1.5,
+                },
+            ),
+            PlacementStage(
+                name="escape_polish",
+                budget_fraction=0.30,
+                nudges=(1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=True,
+                allow_group_nudges=True,
+                weights={
+                    "rf_excess_mm": 2.5,
+                    "hsi_length_mm": 1.5,
+                    "hsi_skew_mm": 4.0,
+                    "limiter_crossing": 6.0,
+                    "escape": 6.0,
+                    "rf_crossing": 0.5,
+                    "power_ir_mm_a": 1.5,
+                    "thermal_crowding": 2.0,
+                    "decoupling_mm": 1.5,
+                    "overflow": 3.0,
+                },
+            ),
+        ]
+    if name == "mixed_hdi":
+        return [
+            PlacementStage(
+                name="rf_hsi_anchor",
+                budget_fraction=0.35,
+                nudges=(2.0, 1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=False,
+                allow_group_nudges=True,
+                focus=("rf", "hsi", "limiter"),
+                weights={
+                    "rf_excess_mm": 3.0,
+                    "hsi_length_mm": 2.5,
+                    "hsi_skew_mm": 6.0,
+                    "limiter_crossing": 8.0,
+                    "escape": 3.0,
+                    "rf_crossing": 0.1,
+                    "power_ir_mm_a": 0.5,
+                    "thermal_crowding": 0.5,
+                    "decoupling_mm": 1.0,
+                    "overflow": 1.0,
+                },
+            ),
+            PlacementStage(
+                name="power_thermal",
+                budget_fraction=0.30,
+                nudges=(2.0, 1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=True,
+                allow_group_nudges=True,
+                focus=("power", "thermal", "decoupling", "hsi"),
+                lock_classes=("rf",),
+                weights={
+                    "rf_excess_mm": 3.0,
+                    "hsi_length_mm": 2.0,
+                    "hsi_skew_mm": 6.0,
+                    "limiter_crossing": 7.0,
+                    "escape": 4.0,
+                    "rf_crossing": 0.3,
+                    "power_ir_mm_a": 2.5,
+                    "thermal_crowding": 3.0,
+                    "decoupling_mm": 2.5,
+                    "overflow": 2.0,
+                },
+            ),
+            PlacementStage(
+                name="hdi_escape_polish",
+                budget_fraction=0.35,
+                nudges=(1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=True,
+                allow_group_nudges=True,
+                weights={
+                    "rf_excess_mm": 2.5,
+                    "hsi_length_mm": 2.0,
+                    "hsi_skew_mm": 6.0,
+                    "limiter_crossing": 6.0,
+                    "escape": 7.0,
+                    "rf_crossing": 0.5,
+                    "power_ir_mm_a": 1.5,
+                    "thermal_crowding": 2.0,
+                    "decoupling_mm": 2.5,
+                    "overflow": 4.0,
+                },
+            ),
+        ]
+    if name == "analytical_mixed":
+        return build_profile("rf_hsi_power_default")
+    raise ValueError(f"unknown placement profile {name!r}; expected one of: {', '.join(PROFILES)}")
+
+
+PROFILES = ("single_stage", "rf_hsi_power_default", "mixed_hdi", "analytical_mixed")
+
+
+def _parse_moats(raw: list[dict] | None) -> list[MoatBarrier]:
+    out = []
+    for i, item in enumerate(raw or ()):
+        if not isinstance(item, dict) or not item.get("rect"):
+            continue
+        r = [float(x) for x in item["rect"]]
+        if len(r) != 4:
+            raise ValueError(f"moat_barriers[{i}].rect must be [x0, y0, x1, y1]")
+        allowed = tuple(str(x) for x in (item.get("allowed_refs") or ()))
+        out.append(MoatBarrier(str(item.get("name") or f"moat_{i}"), (min(r[0], r[2]), min(r[1], r[3]), max(r[0], r[2]), max(r[1], r[3])), allowed))
+    return out
+
+
+def _parse_stages(raw: list[dict] | None) -> list[PlacementStage]:
+    stages = []
+    for i, row in enumerate(raw or ()):
+        if not isinstance(row, dict):
+            raise TypeError(f"stages[{i}] must be a mapping")
+        stages.append(PlacementStage(
+            name=str(row.get("name") or f"stage_{i + 1}"),
+            budget_fraction=float(row.get("budget_fraction", 1.0 / max(len(raw or ()), 1))),
+            passes=int(row["passes"]) if row.get("passes") is not None else None,
+            nudges=tuple(float(x) for x in (row.get("nudges") or (0.25, 0.5, 1.0, 2.0))),
+            allow_turns=bool(row.get("allow_turns", True)),
+            allow_swaps=bool(row.get("allow_swaps", True)),
+            allow_group_nudges=bool(row.get("allow_group_nudges", True)),
+            focus=tuple(str(x) for x in (row.get("focus") or ())),
+            lock_classes=tuple(str(x) for x in (row.get("lock_classes") or ())),
+            weights={str(k): float(v) for k, v in (row.get("weights") or {}).items()},
+        ))
+    return stages
+
+
+def _load_yaml_dict(path: Path) -> dict[str, Any]:
+    import yaml
+    doc = yaml.safe_load(Path(path).read_text())
+    return doc if isinstance(doc, dict) else {}
+
+
+def load_guidelines(
+    guidelines_path: Path | dict | None = None,
+    profile: str | None = None,
+    chains_path: Path | None = None,
+    lock_rotation: str | None = None,
+) -> PlacementGuidelines:
+    """Load multi-stage guidelines and constraints from YAML or embedded chain metadata."""
+    merged: dict[str, Any] = {}
+    if chains_path is not None and Path(chains_path).is_file():
+        cdoc = _load_yaml_dict(Path(chains_path))
+        for sec in ("placement", "guidelines"):
+            if isinstance(cdoc.get(sec), dict):
+                merged.update(cdoc[sec])
+        for k in ("locked_rotation", "fixed", "moat_barriers", "rigid_clusters", "power_rails", "part_watts", "hsi_pairs"):
+            if k in cdoc and cdoc[k] is not None:
+                merged[k] = cdoc[k]
+        if cdoc.get("guidelines") and not isinstance(cdoc.get("guidelines"), dict):
+            merged["guidelines"] = cdoc["guidelines"]
+
+    if isinstance(guidelines_path, dict):
+        merged.update(guidelines_path)
+    elif guidelines_path is not None:
+        gdoc = _load_yaml_dict(Path(guidelines_path))
+        if isinstance(gdoc.get("placement"), dict):
+            merged.update(gdoc["placement"])
+        merged.update({k: v for k, v in gdoc.items() if k != "placement"})
+
+    raw_stages = merged.get("stages")
+    has_mixed_meta = any(merged.get(k) for k in ("power_rails", "part_watts", "hsi_pairs", "moat_barriers", "rigid_clusters", "guidelines"))
+    chosen_profile = profile or merged.get("profile") or ("rf_hsi_power_default" if (has_mixed_meta and not raw_stages) else "single_stage")
+    stages = _parse_stages(raw_stages) if raw_stages else build_profile(chosen_profile)
+
+    locked_rot = [str(x) for x in (merged.get("locked_rotation") or ())]
+    if lock_rotation:
+        locked_rot.append(str(lock_rotation))
+    fixed = [str(x) for x in (merged.get("fixed") or ())]
+
+    return PlacementGuidelines(
+        profile=chosen_profile,
+        stages=stages,
+        locked_rotation=locked_rot,
+        fixed=fixed,
+        moat_barriers=_parse_moats(merged.get("moat_barriers")),
+        rigid_clusters=[[str(r) for r in grp] for grp in (merged.get("rigid_clusters") or ()) if len(grp) >= 2],
+        power_rails=list(merged.get("power_rails") or ()),
+        part_watts={str(k): float(v) for k, v in (merged.get("part_watts") or {}).items()},
+        hsi_pairs=list(merged.get("hsi_pairs") or ()),
+        analytical_seed=bool(merged.get("analytical_seed", chosen_profile == "analytical_mixed")),
+    )

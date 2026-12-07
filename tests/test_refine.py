@@ -300,8 +300,14 @@ def test_group_candidates_and_chain_groups_and_kicad_cli_from_edaloop(tmp_path, 
 
 
 def test_kicad_cli_resolves_through_edaloop_toolchain(monkeypatch, tmp_path):
+    import sys
+    import types
+
     fake_cli = tmp_path / "k11-cli"
     fake_cli.write_text("")
     monkeypatch.delenv("KICAD_CLI", raising=False)
-    monkeypatch.setattr("edaloop.toolchain.paths", lambda: {"kicad_cli": str(fake_cli)})
+    fake_tc = types.SimpleNamespace(paths=lambda: {"kicad_cli": str(fake_cli)})
+    fake_pkg = types.SimpleNamespace(toolchain=fake_tc)
+    monkeypatch.setitem(sys.modules, "edaloop", fake_pkg)
+    monkeypatch.setitem(sys.modules, "edaloop.toolchain", fake_tc)
     assert refine.kicad_cli() == str(fake_cli)

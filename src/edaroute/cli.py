@@ -50,6 +50,11 @@ def main(argv=None) -> int:
                          "is missing or fails), strip them, or keep them stale")
     rf.add_argument("--edaloop", type=Path, metavar="PATH",
                     help="the edaloop repository (or its src) to take the placement critic from, if it isn't installed")
+    rf.add_argument("--guidelines", type=Path, help="YAML file defining multi-stage weights, moats, rotation locks, and rigid clusters")
+    rf.add_argument("--profile", choices=["single_stage", "rf_hsi_power_default", "mixed_hdi", "analytical_mixed"],
+                    help="built-in placement guideline profile")
+    rf.add_argument("--lock-rotation", dest="lock_rotation", help="regex of references that may translate but never rotate")
+    rf.add_argument("--analytical", action="store_true", help="run continuum force-directed global seed + legalizer before discrete search")
     rp = sub.add_parser("replay", help="apply the moves a refine report kept to the board it refined")
     rp.add_argument("board", type=Path)
     rp.add_argument("report", type=Path, help="the *.refine.json refine wrote")
@@ -85,8 +90,12 @@ def main(argv=None) -> int:
             print(f"edaroute refine: {e}", file=sys.stderr)
             return 2
         args.out = out_path
-        r = refine.refine(args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing,
-                          args.zones, args.edaloop)
+        r = refine.refine(
+            args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing,
+            args.zones, args.edaloop,
+            guidelines=args.guidelines, profile=args.profile, lock_rotation=args.lock_rotation,
+            analytical_seed=True if args.analytical else None,
+        )
         if args.out:
             Path(str(args.out) + ".refine.json").write_text(json.dumps(r, indent=1, default=str))
         return 0

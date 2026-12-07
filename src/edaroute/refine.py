@@ -828,3 +828,125 @@ def refine(
         "seconds": round(time.time() - t0),
     }
 
+
+def _surrogate_cost(board: kicad.Board, layout: Layout, state: dict) -> float:
+    """Fast deterministic HPWL surrogate when no external scorer is injected."""
+    total = 0.0
+    for net, members in board.nets.items():
+        if net.upper() == "GND":
+            continue
+        pts = []
+        for ref, _ in members:
+            if ref in layout.parts:
+                bx = layout.box(ref, state)
+                pts.append(((bx[0] + bx[2]) * 0.5, (bx[1] + bx[3]) * 0.5))
+        if len(pts) >= 2:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            total += (max(xs) - min(xs)) + (max(ys) - min(ys))
+    return round(total, 6)
+
+
+def parallel_tempering_refine(
+    board_path: Path,
+    chains_path: Path | None = None,
+    out_path: Path | None = None,
+    *,
+    replicas: int = 4,
+    steps: int = 40,
+    t_min: float = 0.2,
+    t_max: float = 5.0,
+    swap_every: int = 5,
+    seed: int = 0,
+    fixed: str | None = None,
+    guidelines: Path | dict | guidelines_mod.PlacementGuidelines | None = None,
+    profile: str | None = None,
+    scorer=None,
+    strip_routing: bool = False,
+    zones: str = "refill",
+) -> dict:
+    """Replica-exchange parallel tempering over legal placement states ranked by critic or surrogate."""
+    import random
+
+    board = kicad.read(board_path)
+    gl = guidelines if isinstance(guidelines, guidelines_mod.PlacementGuidelines) else guidelines_mod.load_guidelines(
+        guidelines_path=guidelines, profile=profile, chains_path=chains_path,
+    )
+    held = {
+        p.ref for p in board.parts
+        if p.locked
+        or (fixed and re.search(fixed, p.ref))
+        or any(re.search(pat, p.ref) for pat in gl.fixed)
+    }
+    layout = Layout(board, held, guidelines=gl)
+    movable = sorted(r for r in layout.parts if r not in held)
+    before = {r: layout.overlaps(r, {}) for r in layout.parts}
+
+    def eval_state(st: dict) -> float:
+        if scorer is not None:
+            return float(scorer(st))
+        return _surrogate_cost(board, layout, st)
+
+    rng = random.Random(seed)
+    n_rep = max(2, int(replicas))
+    if n_rep == 1:
+        temps = [t_min]
+    else:
+        ratio = (max(t_max, t_min + 1e-6) / max(t_min, 1e-6)) ** (1.0 / (n_rep - 1))
+        temps = [t_min * (ratio ** k) for k in range(n_rep)]
+
+    states: list[dict] = [{} for _ in range(n_rep)]
+    base_cost = eval_state({})
+    costs: list[float] = [base_cost for _ in range(n_rep)]
+    best_state: dict = {}
+    best_cost = base_cost
+    accepted = 0
+    replica_swaps = 0
+
+    for step in range(max(1, int(steps))):
+        if not movable:
+            break
+        for i in range(n_rep):
+            ref = rng.choice(movable)
+            cands = layout.candidates(ref, states[i], nudges=(0.5, 1.0, 2.0), allow_swaps=False, movable=set(movable))
+            legal_cands = [c for c in cands if layout.legal([r for r in c if c[r] != states[i].get(r)], c, before)]
+            if not legal_cands:
+                continue
+            cand = rng.choice(legal_cands)
+            c_new = eval_state(cand)
+            delta = c_new - costs[i]
+            if delta <= 0.0 or rng.random() < math.exp(-delta / max(temps[i], 1e-6)):
+                states[i] = cand
+                costs[i] = c_new
+                accepted += 1
+                if c_new < best_cost - 1e-9:
+                    best_cost = c_new
+                    best_state = dict(cand)
+
+        if swap_every > 0 and (step + 1) % swap_every == 0:
+            offset = (step // swap_every) % 2
+            for i in range(offset, n_rep - 1, 2):
+                d_beta = (1.0 / max(temps[i], 1e-6)) - (1.0 / max(temps[i + 1], 1e-6))
+                d_e = costs[i + 1] - costs[i]
+                exponent = min(50.0, d_beta * d_e)
+                if exponent >= 0.0 or rng.random() < math.exp(exponent):
+                    states[i], states[i + 1] = states[i + 1], states[i]
+                    costs[i], costs[i + 1] = costs[i + 1], costs[i]
+                    replica_swaps += 1
+
+    if out_path is not None:
+        importer.place_parts(board_path, out_path, best_state, strip_routing=strip_routing)
+        settle_zones(out_path, zones, strip_routing)
+
+    return {
+        "replicas": n_rep,
+        "steps": steps,
+        "start_cost": round(base_cost, 6),
+        "best_cost": round(best_cost, 6),
+        "accepted_proposals": accepted,
+        "replica_swaps": replica_swaps,
+        "moved": sorted(best_state),
+        "placements": placements(best_state),
+        "temperatures": [round(t, 4) for t in temps],
+    }
+

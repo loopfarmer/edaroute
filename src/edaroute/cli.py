@@ -68,7 +68,39 @@ def main(argv=None) -> int:
     rp.add_argument("out", type=Path, help="the .kicad_pcb to write")
     rp.add_argument("--strip-routing", action="store_true", help="remove tracks, vias and zone fills from the output")
     rp.add_argument("--zones", choices=["refill", "strip", "keep"], default="refill", help="zone fills, as for refine")
+    rr = sub.add_parser("region-route", help="partition, floorplan, coarse-route (PathFinder), and parallel-route regions")
+    rr.add_argument("board", type=Path)
+    rr.add_argument("--clusters", type=int, default=4, help="number of floorplan clusters (default 4)")
+    rr.add_argument("--layers", type=int, default=2, help="signal layers per boundary slot (default 2)")
+    rr.add_argument("--rounds", type=int, default=5, help="max closed-loop negotiation rounds (default 5)")
+    rr.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    if args.cmd == "region-route":
+        from . import coarse_route, kicad, partition, regional
+
+        board = kicad.read(args.board)
+        outline = board.outline or (0.0, 0.0, 100.0, 100.0)
+        part_res = partition.partition_netlist(board, k_clusters=args.clusters)
+        pos = {p.ref: ((p.box()[0] + p.box()[2]) * 0.5, (p.box()[1] + p.box()[3]) * 0.5) for p in board.parts}
+        regions = partition.floorplan_clusters(part_res, outline, fixed_positions=pos)
+        mesh = coarse_route.build_capacity_mesh(regions, layers=args.layers)
+        reg_nets = {
+            net: [part_res.assignment[r] for r, _ in members if r in part_res.assignment]
+            for net, members in board.nets.items()
+            if net.upper() != "GND"
+        }
+        res = regional.route_regions_parallel(board, mesh, reg_nets, max_negotiation_rounds=args.rounds)
+        summary = {
+            "clusters": len(part_res.clusters),
+            "backend": part_res.backend,
+            "cut_edges": part_res.cut_edges,
+            "converged": res.converged,
+            "rounds": res.rounds,
+            "segments": len(res.segments),
+            "failed_nets": res.failed_nets,
+        }
+        print(json.dumps(summary, indent=1))
+        return 0 if res.converged else 1
     if args.cmd == "replay":
         from . import refine
         refine.replay(args.board, json.loads(args.report.read_text()), args.out, args.strip_routing, args.zones)

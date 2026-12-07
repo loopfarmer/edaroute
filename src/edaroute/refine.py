@@ -80,12 +80,18 @@ def use_edaloop(path: str | Path | None = None) -> Path:
 _W: dict = {}
 
 
+def _unpack_move(pose) -> tuple[float, float, int, bool]:
+    if len(pose) > 3:
+        return float(pose[0]), float(pose[1]), int(pose[2]), bool(pose[3])
+    return float(pose[0]), float(pose[1]), int(pose[2]), False
+
+
 def _init(board_path: str, chains_path: str, critic_cfg: dict | None = None):
     from edaloop import placement
     from edaloop.scripts.kicad_pcb import Board, load_chains
     board = Board(board_path)
     _W["board"] = board
-    _W["home"] = {id(p): (p.x, p.y, p.ang) for p in board.pads}
+    _W["home"] = {id(p): (p.x, p.y, p.ang, tuple(getattr(p, "layers", ()))) for p in board.pads}
     _W["by_ref"] = {}
     for p in board.pads:
         _W["by_ref"].setdefault(p.ref, []).append(p)
@@ -106,15 +112,21 @@ def _apply(moves: dict):
     """Put each pad of a moved part where `moves` takes it, from its home position; every other pad home."""
     board = _W["board"]
     for p in board.pads:
-        p.x, p.y, p.ang = _W["home"][id(p)]
-    for ref, (cx, cy, k) in moves.items():
+        p.x, p.y, p.ang, lyrs = _W["home"][id(p)]
+        if hasattr(p, "layers") and lyrs:
+            p.layers = list(lyrs)
+    for ref, pose in moves.items():
+        cx, cy, k, flipped = _unpack_move(pose)
         c0x, c0y = _W["centre"][ref]
         t = math.radians(90.0 * k)
         for p in _W["by_ref"].get(ref, []):
-            dx, dy = p.x - c0x, p.y - c0y
+            dx = p.x - c0x
+            dy = (-p.y + 2 * c0y if flipped else p.y) - c0y
             p.x = cx + dx * math.cos(t) + dy * math.sin(t)       # counter-clockwise seen from the top, y down (edaloop's)
             p.y = cy - dx * math.sin(t) + dy * math.cos(t)
             p.ang = (p.ang + 90.0 * k) % 360
+            if flipped and hasattr(p, "layers"):
+                p.layers = [("B.Cu" if l == "F.Cu" else "F.Cu" if l == "B.Cu" else l) for l in p.layers]
 
 
 def _score(payload, full: bool = False):
@@ -123,8 +135,19 @@ def _score(payload, full: bool = False):
     else:
         moves, weights = payload, None
     _apply(moves)
-    c = _W["session"].evaluate(moved_refs=set(moves), weights_override=weights, full=False)
-    return (c.cost, c.metrics, c.findings) if full else c.cost
+    area_w = 0.0
+    sess_weights = weights
+    if weights and "board_area_mm2" in weights:
+        area_w = float(weights["board_area_mm2"])
+        sess_weights = {k: v for k, v in weights.items() if k != "board_area_mm2"}
+    c = _W["session"].evaluate(moved_refs=set(moves), weights_override=sess_weights, full=False)
+    total_cost = float(c.cost)
+    if area_w > 0.0 and _W["board"].pads:
+        xs = [p.x for p in _W["board"].pads]
+        ys = [p.y for p in _W["board"].pads]
+        area = (max(xs) - min(xs)) * (max(ys) - min(ys))
+        total_cost = round(total_cost + area_w * area * 0.05, 4)
+    return (total_cost, c.metrics, c.findings) if full else total_cost
 
 
 # ------------------------------------------------------------------------------------------------ geometry and moves
@@ -152,18 +175,24 @@ class Layout:
         x0, y0, x1, y1 = self.home[ref]
         if ref not in moves:
             return x0, y0, x1, y1
-        cx, cy, k = moves[ref]
+        cx, cy, k, _ = _unpack_move(moves[ref])
         w, h = (y1 - y0, x1 - x0) if k % 2 else (x1 - x0, y1 - y0)
         return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
 
+    def side_of(self, ref: str, moves: dict) -> str:
+        s = self.parts[ref].side
+        if ref in moves and _unpack_move(moves[ref])[3]:
+            return "bottom" if s == "top" else "top"
+        return s
+
     def overlaps(self, ref: str, moves: dict) -> int:
         a = self.box(ref, moves)
-        side = self.parts[ref].side
-        cand_refs: set[str] = {r for r in moves if r != ref and r in self.parts and self.parts[r].side == side}
+        side = self.side_of(ref, moves)
+        cand_refs: set[str] = {r for r in moves if r != ref and r in self.parts and self.side_of(r, moves) == side}
         for ix in range(math.floor(a[0] / self._CELL_MM), math.floor(a[2] / self._CELL_MM) + 1):
             for iy in range(math.floor(a[1] / self._CELL_MM), math.floor(a[3] / self._CELL_MM) + 1):
                 for other in self._grid.get((side, ix, iy), ()):
-                    if other != ref:
+                    if other != ref and self.side_of(other, moves) == side:
                         cand_refs.add(other)
         n = 0
         for other in cand_refs:
@@ -189,7 +218,7 @@ class Layout:
             hits_now = min(bx[2], mx1) - max(bx[0], mx0) > 1e-6 and min(bx[3], my1) - max(bx[1], my0) > 1e-6
             if moat.is_allowed(ref):
                 # Barrier parts (e.g. isolation transformer) must keep rotation and remain across the moat.
-                if ref in moves and (moves[ref][2] % 4) != 0:
+                if ref in moves and (_unpack_move(moves[ref])[2] % 4) != 0:
                     return False
                 if not hits_now:
                     return False
@@ -199,8 +228,93 @@ class Layout:
                     return False
         return True
 
+    def height_ok(self, ref: str, moves: dict) -> bool:
+        if not self.guidelines or not self.guidelines.height_keepouts:
+            return True
+        bx = self.box(ref, moves)
+        side = self.side_of(ref, moves)
+        h = self.guidelines.part_heights_mm.get(ref, 1.2)
+        for hk in self.guidelines.height_keepouts:
+            if hk.side not in ("both", side):
+                continue
+            kx0, ky0, kx1, ky1 = hk.rect
+            if min(bx[2], kx1) - max(bx[0], kx0) > 1e-6 and min(bx[3], ky1) - max(bx[1], ky0) > 1e-6 and h > hk.max_height_mm + 1e-6:
+                return False
+        return True
+
+    def bend_ok(self, ref: str, moves: dict) -> bool:
+        if not self.guidelines or not self.guidelines.bend_zones:
+            return True
+        bx = self.box(ref, moves)
+        for bz in self.guidelines.bend_zones:
+            kx0, ky0, kx1, ky1 = bz.rect
+            if min(bx[2], kx1) - max(bx[0], kx0) > 1e-6 and min(bx[3], ky1) - max(bx[1], ky0) > 1e-6:
+                return False
+        return True
+
+    def dru_ok(self, ref: str, moves: dict) -> bool:
+        if not self.guidelines or not self.guidelines.dru_clearances:
+            return True
+        part_classes = self._part_classes()
+        ca = part_classes.get(ref, set())
+        if not ca:
+            return True
+        a = self.box(ref, moves)
+        side = self.side_of(ref, moves)
+        for other in self.parts:
+            if other == ref or self.side_of(other, moves) != side:
+                continue
+            cb = part_classes.get(other, set())
+            req = 0.0
+            for rule in self.guidelines.dru_clearances:
+                ra, rb = rule.get("class_a", ""), rule.get("class_b", "*")
+                if (ra in ca and (rb in cb or rb == "*")) or (ra in cb and (rb in ca or rb == "*")):
+                    req = max(req, float(rule.get("clearance_mm", 0.0)))
+            if req <= 0.0:
+                continue
+            b = self.box(other, moves)
+            gap = math.hypot(max(a[0] - b[2], 0.0, b[0] - a[2]), max(a[1] - b[3], 0.0, b[1] - a[3]))
+            if gap + 1e-6 < req:
+                ha, hb = self.home[ref], self.home[other]
+                hgap = math.hypot(max(ha[0] - hb[2], 0.0, hb[0] - ha[2]), max(ha[1] - hb[3], 0.0, hb[1] - ha[3]))
+                if gap + 1e-6 < min(req, hgap):
+                    return False
+        return True
+
+    def _part_classes(self) -> dict[str, set[str]]:
+        if hasattr(self, "_cached_classes"):
+            return self._cached_classes
+        out: dict[str, set[str]] = {}
+        hsi_nets = {str(p.get(k)) for p in (self.guidelines.hsi_pairs if self.guidelines else ()) for k in ("pos", "neg") if p.get(k)}
+        pwr_nets = {str(r.get("net")) for r in (self.guidelines.power_rails if self.guidelines else ()) if r.get("net")}
+        for ref, part in self.parts.items():
+            cls = set()
+            for pd in part.pads:
+                n = pd.net
+                if not n or n == "GND":
+                    continue
+                if n in hsi_nets or re.search(r"CLK|LVDS|DIFF|USB", n, re.IGNORECASE):
+                    cls.add("HSI")
+                elif n in pwr_nets or re.match(r"^(?:VDD|VCC|\+\d|VBAT|3V3|5V)", n, re.IGNORECASE):
+                    cls.add("Power")
+                elif re.search(r"^RF|ANT|LO_|IF_", n, re.IGNORECASE):
+                    cls.add("RF")
+                else:
+                    cls.add("Default")
+            out[ref] = cls
+        self._cached_classes = out
+        return out
+
     def legal(self, refs, moves: dict, before: dict) -> bool:
-        return all(self.inside(r, moves) and self.moat_ok(r, moves) and self.overlaps(r, moves) <= before[r] for r in refs)
+        return all(
+            self.inside(r, moves)
+            and self.moat_ok(r, moves)
+            and self.height_ok(r, moves)
+            and self.bend_ok(r, moves)
+            and self.dru_ok(r, moves)
+            and self.overlaps(r, moves) <= before[r]
+            for r in refs
+        )
 
     def candidates(
         self,
@@ -209,38 +323,47 @@ class Layout:
         nudges: tuple[float, ...] | None = None,
         allow_turns: bool = True,
         allow_swaps: bool = True,
+        allow_side_flip: bool = False,
         movable: set[str] | None = None,
     ) -> list[dict]:
         """The moves to try for one part, as whole new move sets."""
-        cx, cy, k = moves.get(ref, (*self.centre0[ref], 0))
+        cx, cy, k, flipped = _unpack_move(moves[ref]) if ref in moves else (*self.centre0[ref], 0, False)
+        def _pack(x: float, y: float, rot_k: int, fl: bool):
+            return (x, y, rot_k, True) if fl else (x, y, rot_k)
+
         steps = nudges or (0.25, 0.5, 1.0, 2.0)
         nudge_dirs = [(s * d, 0) for d in steps for s in (1, -1)] + [(0, s * d) for d in steps for s in (1, -1)]
-        out = [{**moves, ref: (cx + dx, cy + dy, k)} for dx, dy in nudge_dirs]
+        out = [{**moves, ref: _pack(cx + dx, cy + dy, k, flipped)} for dx, dy in nudge_dirs]
         rot_locked = bool(self.guidelines and self.guidelines.rotation_locked(ref))
         if allow_turns and not rot_locked:
-            out += [{**moves, ref: (cx, cy, (k + q) % 4)} for q in (1, 2, 3)]
+            out += [{**moves, ref: _pack(cx, cy, (k + q) % 4, flipped)} for q in (1, 2, 3)]
+        if allow_side_flip and not rot_locked and ref[0] in ("C", "R", "L"):
+            out.append({**moves, ref: _pack(cx, cy, k, not flipped)})
         if allow_swaps:
             fp = self.parts[ref].footprint
+            my_side = self.side_of(ref, moves)
             for other, part in self.parts.items():
                 if other == ref or other in self.fixed or (movable is not None and other not in movable):
                     continue
-                if part.footprint != fp or part.side != self.parts[ref].side:
+                if part.footprint != fp or self.side_of(other, moves) != my_side:
                     continue
-                ox, oy, ok = moves.get(other, (*self.centre0[other], 0))
+                ox, oy, ok, ofl = _unpack_move(moves[other]) if other in moves else (*self.centre0[other], 0, False)
                 other_rot_locked = bool(self.guidelines and self.guidelines.rotation_locked(other))
                 if (k != ok) and (rot_locked or other_rot_locked):
                     continue
                 if math.hypot(ox - cx, oy - cy) <= SWAP_RADIUS_MM:
-                    out.append({**moves, ref: (ox, oy, k), other: (cx, cy, ok)})
+                    out.append({**moves, ref: _pack(ox, oy, k, flipped), other: _pack(cx, cy, ok, ofl)})
         return out
 
     def group_candidates(self, group: list[str], moves: dict) -> list[dict]:
         """Rigid-body translations of a coupled RF chain or power/support cluster."""
-        base = {r: moves.get(r, (*self.centre0[r], 0)) for r in group if r in self.centre0 and r not in self.fixed}
+        base = {r: (_unpack_move(moves[r]) if r in moves else (*self.centre0[r], 0, False)) for r in group if r in self.centre0 and r not in self.fixed}
         if len(base) < 2:
             return []
-        return [{**moves, **{r: (cx + dx, cy + dy, k) for r, (cx, cy, k) in base.items()}}
-                for dx, dy in GROUP_NUDGES]
+        return [
+            {**moves, **{r: ((cx + dx, cy + dy, k, True) if fl else (cx + dx, cy + dy, k)) for r, (cx, cy, k, fl) in base.items()}}
+            for dx, dy in GROUP_NUDGES
+        ]
 
 
 def _chain_groups(chains: list, movable: set[str]) -> list[list[str]]:
@@ -323,15 +446,18 @@ def describe_move(before: dict, after: dict, centre0: dict, n_pass: int, cost_be
     replays the run (`replay_state`)."""
     parts = []
     for ref in sorted(r for r in after if after[r] != before.get(r)):
-        x0, y0, k0 = before[ref] if ref in before else (*centre0[ref], 0)
-        x1, y1, k1 = after[ref]
-        parts.append({"ref": ref, "dx": round(x1 - x0, 6), "dy": round(y1 - y0, 6), "rotation": 90 * ((k1 - k0) % 4),
-                      "x": round(x1, 6), "y": round(y1, 6), "quarter_turns": k1 % 4})
+        x0, y0, k0, f0 = _unpack_move(before[ref]) if ref in before else (*centre0[ref], 0, False)
+        x1, y1, k1, f1 = _unpack_move(after[ref])
+        rec = {"ref": ref, "dx": round(x1 - x0, 6), "dy": round(y1 - y0, 6), "rotation": 90 * ((k1 - k0) % 4),
+               "x": round(x1, 6), "y": round(y1, 6), "quarter_turns": k1 % 4}
+        if f0 != f1:
+            rec["side_flip"] = True
+        parts.append(rec)
     same_shift = len(parts) > 1 and all(
-        p["rotation"] == 0 and abs(p["dx"] - parts[0]["dx"]) < 1e-6 and abs(p["dy"] - parts[0]["dy"]) < 1e-6
+        p["rotation"] == 0 and not p.get("side_flip") and abs(p["dx"] - parts[0]["dx"]) < 1e-6 and abs(p["dy"] - parts[0]["dy"]) < 1e-6
         for p in parts
     )
-    kind = "group_nudge" if same_shift else "swap" if len(parts) > 1 else "turn" if parts and parts[0]["rotation"] else "nudge"
+    kind = "group_nudge" if same_shift else "swap" if len(parts) > 1 else "flip" if parts and parts[0].get("side_flip") else "turn" if parts and parts[0]["rotation"] else "nudge"
     return {"pass": n_pass, "kind": kind, "parts": parts, "cost_before": cost_before, "cost_after": cost_after}
 
 
@@ -343,6 +469,8 @@ def move_text(move: dict) -> str:
     if move["kind"] == "swap":
         return f"swap {' <-> '.join(p['ref'] for p in move['parts'])}"
     p = move["parts"][0]
+    if move["kind"] == "flip":
+        return f"{p['ref']} flip side"
     if move["kind"] == "turn":
         return f"{p['ref']} turn {p['rotation']}"
     return f"{p['ref']} nudge ({p['dx']:+g}, {p['dy']:+g}) mm"
@@ -350,7 +478,14 @@ def move_text(move: dict) -> str:
 
 def placements(state: dict) -> dict:
     """Where each moved part ended up: its outline's centre (mm, y down) and quarter turns from the board's own."""
-    return {r: {"x": round(x, 6), "y": round(y, 6), "quarter_turns": k % 4} for r, (x, y, k) in sorted(state.items())}
+    out = {}
+    for r, pose in sorted(state.items()):
+        x, y, k, fl = _unpack_move(pose)
+        rec = {"x": round(x, 6), "y": round(y, 6), "quarter_turns": k % 4}
+        if fl:
+            rec["side_flip"] = True
+        out[r] = rec
+    return out
 
 
 def replay_state(board: kicad.Board, report: dict) -> dict:
@@ -519,6 +654,7 @@ def refine(
     profile: str | None = None,
     lock_rotation: str | None = None,
     analytical_seed: bool | None = None,
+    dru_path: Path | None = None,
 ) -> dict:
     """Refine `board_path` with single- or multi-stage mixed-weighting guidelines and write `out_path`."""
     if zones not in ZONE_MODES:
@@ -526,8 +662,10 @@ def refine(
     use_edaloop(edaloop)
     chains_path = find_chains(board_path, chains_path)
     log(f"chains: {chains_path}")
+    default_dru = dru_path or (board_path.with_suffix(".kicad_dru") if board_path.with_suffix(".kicad_dru").exists() else None)
     gl = guidelines if isinstance(guidelines, guidelines_mod.PlacementGuidelines) else guidelines_mod.load_guidelines(
         guidelines_path=guidelines, profile=profile, chains_path=chains_path, lock_rotation=lock_rotation,
+        dru_path=default_dru,
     )
     board = kicad.read(board_path)
     held = {
@@ -619,6 +757,7 @@ def refine(
                             nudges=stage.nudges,
                             allow_turns=stage.allow_turns,
                             allow_swaps=stage.allow_swaps,
+                            allow_side_flip=stage.allow_side_flip,
                             movable=stage_movable,
                         )
                         if layout.legal([r for r in c if c[r] != state.get(r)], c, before)

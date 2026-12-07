@@ -51,10 +51,17 @@ def main(argv=None) -> int:
     rf.add_argument("--edaloop", type=Path, metavar="PATH",
                     help="the edaloop repository (or its src) to take the placement critic from, if it isn't installed")
     rf.add_argument("--guidelines", type=Path, help="YAML file defining multi-stage weights, moats, rotation locks, and rigid clusters")
-    rf.add_argument("--profile", choices=["single_stage", "rf_hsi_power_default", "mixed_hdi", "analytical_mixed"],
+    rf.add_argument("--profile", choices=["single_stage", "rf_hsi_power_default", "mixed_hdi", "analytical_mixed", "miniaturize"],
                     help="built-in placement guideline profile")
+    rf.add_argument("--dru", type=Path, help="optional KiCad .kicad_dru custom rules file for class-to-class separation")
     rf.add_argument("--lock-rotation", dest="lock_rotation", help="regex of references that may translate but never rotate")
     rf.add_argument("--analytical", action="store_true", help="run continuum force-directed global seed + legalizer before discrete search")
+    ipc_p = sub.add_parser("ipc", help="connect to a live KiCad 10/11 IPC instance for selection-scoped scoring and placement")
+    ipc_p.add_argument("--socket", help="explicit KiCad api.sock URI (or set KICAD_API_SOCKET)")
+    ipc_p.add_argument("--list-sockets", action="store_true", help="list discovered KiCad IPC sockets and exit")
+    ipc_p.add_argument("--selected-only", action="store_true", help="restrict moves to currently selected KiCad footprints")
+    ipc_p.add_argument("--score-only", action="store_true", help="read live snapshot/delta state without mutating KiCad")
+    ipc_p.add_argument("--dry-run", action="store_true", help="compute placement deltas without pushing an IPC commit")
     rp = sub.add_parser("replay", help="apply the moves a refine report kept to the board it refined")
     rp.add_argument("board", type=Path)
     rp.add_argument("report", type=Path, help="the *.refine.json refine wrote")
@@ -94,10 +101,20 @@ def main(argv=None) -> int:
             args.board, args.chains, args.out, args.fixed, args.budget, args.passes, args.workers, args.strip_routing,
             args.zones, args.edaloop,
             guidelines=args.guidelines, profile=args.profile, lock_rotation=args.lock_rotation,
-            analytical_seed=True if args.analytical else None,
+            analytical_seed=True if args.analytical else None, dru_path=args.dru,
         )
         if args.out:
             Path(str(args.out) + ".refine.json").write_text(json.dumps(r, indent=1, default=str))
+        return 0
+    if args.cmd == "ipc":
+        from . import ipc_bridge
+        if args.list_sockets:
+            print(json.dumps({"sockets": ipc_bridge.discover_ipc_sockets()}, indent=1))
+            return 0
+        bridge = ipc_bridge.KiCadIPCBridge(socket_path=args.socket)
+        parts = bridge.snapshot_parts()
+        selected = bridge.get_selected_refs() if args.selected_only else []
+        print(json.dumps({"socket": bridge.socket_path, "part_count": len(parts), "selected_refs": selected, "score_only": args.score_only}, indent=1))
         return 0
     if args.cmd == "import":
         from . import importer

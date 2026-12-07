@@ -19,6 +19,22 @@ class MoatBarrier:
 
 
 @dataclass
+class HeightKeepout:
+    """3D enclosure ceiling or bottom-side pogo/testpad clearance keepout."""
+    name: str
+    rect: tuple[float, float, float, float]
+    max_height_mm: float = 1.5
+    side: str = "both"  # "top" | "bottom" | "both"
+
+
+@dataclass
+class BendZoneKeepout:
+    """Rigid-flex bend region where footprints must never be placed."""
+    name: str
+    rect: tuple[float, float, float, float]
+
+
+@dataclass
 class PlacementStage:
     """One optimization stage with its own budget share, move operators, and mixed cost weights."""
     name: str
@@ -28,6 +44,7 @@ class PlacementStage:
     allow_turns: bool = True
     allow_swaps: bool = True
     allow_group_nudges: bool = True
+    allow_side_flip: bool = False
     focus: tuple[str, ...] = ()          # e.g. ("rf", "hsi", "limiter", "escape", "power", "thermal", "decoupling")
     lock_classes: tuple[str, ...] = ()   # e.g. ("rf",) freezes RF chain parts during later stages
     weights: dict[str, float] = field(default_factory=dict)
@@ -41,6 +58,10 @@ class PlacementGuidelines:
     locked_rotation: list[str] = field(default_factory=list)
     fixed: list[str] = field(default_factory=list)
     moat_barriers: list[MoatBarrier] = field(default_factory=list)
+    height_keepouts: list[HeightKeepout] = field(default_factory=list)
+    bend_zones: list[BendZoneKeepout] = field(default_factory=list)
+    dru_clearances: list[dict[str, Any]] = field(default_factory=list)
+    part_heights_mm: dict[str, float] = field(default_factory=dict)
     rigid_clusters: list[list[str]] = field(default_factory=list)
     power_rails: list[dict] = field(default_factory=list)
     part_watts: dict[str, float] = field(default_factory=dict)
@@ -212,10 +233,66 @@ def build_profile(name: str) -> list[PlacementStage]:
         ]
     if name == "analytical_mixed":
         return build_profile("rf_hsi_power_default")
+    if name == "miniaturize":
+        return [
+            PlacementStage(
+                name="rf_hsi_anchor",
+                budget_fraction=0.35,
+                nudges=(1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=False,
+                allow_group_nudges=True,
+                focus=("rf", "hsi", "limiter"),
+                weights={
+                    "rf_excess_mm": 3.0,
+                    "hsi_length_mm": 2.0,
+                    "hsi_skew_mm": 5.0,
+                    "limiter_crossing": 8.0,
+                    "escape": 2.5,
+                    "rf_crossing": 0.2,
+                    "board_area_mm2": 0.5,
+                },
+            ),
+            PlacementStage(
+                name="compact_side_flip",
+                budget_fraction=0.35,
+                nudges=(1.0, 0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=True,
+                allow_group_nudges=True,
+                allow_side_flip=True,
+                focus=("decoupling", "power", "thermal"),
+                lock_classes=("rf",),
+                weights={
+                    "rf_excess_mm": 3.0,
+                    "power_ir_mm_a": 2.0,
+                    "decoupling_mm": 3.0,
+                    "thermal_crowding": 2.0,
+                    "escape": 3.5,
+                    "board_area_mm2": 1.5,
+                },
+            ),
+            PlacementStage(
+                name="polish",
+                budget_fraction=0.30,
+                nudges=(0.5, 0.25),
+                allow_turns=True,
+                allow_swaps=True,
+                allow_group_nudges=False,
+                allow_side_flip=False,
+                weights={
+                    "rf_excess_mm": 2.5,
+                    "escape": 5.0,
+                    "overflow": 3.0,
+                    "decoupling_mm": 2.0,
+                    "board_area_mm2": 1.0,
+                },
+            ),
+        ]
     raise ValueError(f"unknown placement profile {name!r}; expected one of: {', '.join(PROFILES)}")
 
 
-PROFILES = ("single_stage", "rf_hsi_power_default", "mixed_hdi", "analytical_mixed")
+PROFILES = ("single_stage", "rf_hsi_power_default", "mixed_hdi", "analytical_mixed", "miniaturize")
 
 
 def _parse_moats(raw: list[dict] | None) -> list[MoatBarrier]:
@@ -244,6 +321,7 @@ def _parse_stages(raw: list[dict] | None) -> list[PlacementStage]:
             allow_turns=bool(row.get("allow_turns", True)),
             allow_swaps=bool(row.get("allow_swaps", True)),
             allow_group_nudges=bool(row.get("allow_group_nudges", True)),
+            allow_side_flip=bool(row.get("allow_side_flip", False)),
             focus=tuple(str(x) for x in (row.get("focus") or ())),
             lock_classes=tuple(str(x) for x in (row.get("lock_classes") or ())),
             weights={str(k): float(v) for k, v in (row.get("weights") or {}).items()},
@@ -262,15 +340,18 @@ def load_guidelines(
     profile: str | None = None,
     chains_path: Path | None = None,
     lock_rotation: str | None = None,
+    dru_path: Path | None = None,
 ) -> PlacementGuidelines:
-    """Load multi-stage guidelines and constraints from YAML or embedded chain metadata."""
+    """Load multi-stage guidelines and constraints from YAML, embedded chain metadata, or `.kicad_dru`."""
+    from . import dru as dru_mod
+
     merged: dict[str, Any] = {}
     if chains_path is not None and Path(chains_path).is_file():
         cdoc = _load_yaml_dict(Path(chains_path))
         for sec in ("placement", "guidelines"):
             if isinstance(cdoc.get(sec), dict):
                 merged.update(cdoc[sec])
-        for k in ("locked_rotation", "fixed", "moat_barriers", "rigid_clusters", "power_rails", "part_watts", "hsi_pairs"):
+        for k in ("locked_rotation", "fixed", "moat_barriers", "height_keepouts", "bend_zones", "part_heights_mm", "rigid_clusters", "power_rails", "part_watts", "hsi_pairs"):
             if k in cdoc and cdoc[k] is not None:
                 merged[k] = cdoc[k]
         if cdoc.get("guidelines") and not isinstance(cdoc.get("guidelines"), dict):
@@ -294,12 +375,42 @@ def load_guidelines(
         locked_rot.append(str(lock_rotation))
     fixed = [str(x) for x in (merged.get("fixed") or ())]
 
+    height_kos = [
+        HeightKeepout(
+            str(h.get("name") or f"height_{i}"),
+            (min(float(h["rect"][0]), float(h["rect"][2])), min(float(h["rect"][1]), float(h["rect"][3])),
+             max(float(h["rect"][0]), float(h["rect"][2])), max(float(h["rect"][1]), float(h["rect"][3]))),
+            float(h.get("max_height_mm", 1.5)),
+            str(h.get("side") or "both").lower(),
+        )
+        for i, h in enumerate(merged.get("height_keepouts") or ())
+        if isinstance(h, dict) and len(h.get("rect") or ()) == 4
+    ]
+    bend_zones = [
+        BendZoneKeepout(
+            str(b.get("name") or f"bend_{i}"),
+            (min(float(r[0]), float(r[2])), min(float(r[1]), float(r[3])), max(float(r[0]), float(r[2])), max(float(r[1]), float(r[3]))),
+        )
+        for i, b in enumerate(merged.get("bend_zones") or ())
+        if isinstance(b, dict) for r in [b.get("rect") or b.get("bounds") or ()] if len(r) == 4
+    ]
+    dru_rules = []
+    if dru_path is not None and Path(dru_path).is_file():
+        rs = dru_mod.parse_dru(Path(dru_path))
+        dru_rules.extend({"class_a": r.class_a, "class_b": r.class_b, "clearance_mm": r.clearance_mm} for r in rs.class_clearances)
+    elif merged.get("dru_clearances"):
+        dru_rules.extend(list(merged.get("dru_clearances") or ()))
+
     return PlacementGuidelines(
         profile=chosen_profile,
         stages=stages,
         locked_rotation=locked_rot,
         fixed=fixed,
         moat_barriers=_parse_moats(merged.get("moat_barriers")),
+        height_keepouts=height_kos,
+        bend_zones=bend_zones,
+        dru_clearances=dru_rules,
+        part_heights_mm={str(k): float(v) for k, v in (merged.get("part_heights_mm") or {}).items()},
         rigid_clusters=[[str(r) for r in grp] for grp in (merged.get("rigid_clusters") or ()) if len(grp) >= 2],
         power_rails=list(merged.get("power_rails") or ()),
         part_watts={str(k): float(v) for k, v in (merged.get("part_watts") or {}).items()},

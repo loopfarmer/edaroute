@@ -122,6 +122,8 @@ class Part:
 class Board:
     parts: list[Part]
     outline: tuple[float, float, float, float] | None   # Edge.Cuts bounding box
+    copper_layers: list[str] = field(default_factory=lambda: ["F.Cu", "B.Cu"])
+    zone_nets: set[str] = field(default_factory=set)
 
     @property
     def nets(self) -> dict[str, list[tuple[str, Pad]]]:
@@ -205,4 +207,22 @@ def read(path: Path) -> Board:
     if edge:
         xs, ys = zip(*edge)
         outline = (min(xs), min(ys), max(xs), max(ys))
-    return Board(parts, outline)
+    all_cu: list[str] = []
+    sig_cu: list[str] = []
+    layers_blk = kid(root, "layers")
+    if layers_blk:
+        for entry in layers_blk[1:]:
+            if isinstance(entry, list) and len(entry) >= 2 and str(entry[1]).endswith(".Cu"):
+                lname = str(entry[1])
+                all_cu.append(lname)
+                if len(entry) < 3 or str(entry[2]) == "signal":
+                    sig_cu.append(lname)
+    copper_layers = sig_cu if len(sig_cu) >= 2 else (all_cu or ["F.Cu", "B.Cu"])
+    zone_nets: set[str] = set()
+    for z in kids(root, "zone"):
+        if kids(z, "keepout"):
+            continue
+        zn = kid(z, "net_name")
+        if zn and len(zn) >= 2 and str(zn[1]):
+            zone_nets.add(str(zn[1]))
+    return Board(parts, outline, copper_layers=copper_layers, zone_nets=zone_nets)

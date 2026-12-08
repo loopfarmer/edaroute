@@ -350,3 +350,63 @@ def floorplan_clusters(
                 anchors[c.cluster_id] = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
     regions = _guillotine_split(partition.clusters, outline_rect, anchors)
     return sorted(regions, key=lambda r: r.region_id)
+
+
+def partition_spatial(
+    board: Any,
+    outline_rect: tuple[float, float, float, float],
+    k_clusters: int = 4,
+) -> tuple[PartitionResult, list[RegionBox]]:
+    """KD-bisect placed components directly inside `outline_rect` so parts stay within their RegionBox."""
+    pos = {pt.ref: ((pt.box()[0] + pt.box()[2]) * 0.5, (pt.box()[1] + pt.box()[3]) * 0.5) for pt in board.parts}
+    if not pos:
+        return PartitionResult(clusters=[], assignment={}, cut_edges=0, backend="empty"), []
+
+    areas = {pt.ref: _part_area(pt) for pt in board.parts}
+    all_refs = sorted(pos)
+    k = max(1, min(int(k_clusters), len(all_refs)))
+
+    def _split(rlist: list[str], rect: tuple[float, float, float, float], kk: int, cid_start: int) -> list[RegionBox]:
+        x0, y0, x1, y1 = rect
+        if kk <= 1 or len(rlist) <= 1:
+            return [
+                RegionBox(
+                    region_id=cid_start,
+                    x0=round(x0, 4),
+                    y0=round(y0, 4),
+                    x1=round(x1, 4),
+                    y1=round(y1, 4),
+                    refs=sorted(rlist),
+                )
+            ]
+        w, h = x1 - x0, y1 - y0
+        split_x = w >= h
+        ordered = sorted(rlist, key=lambda r: (pos[r][0 if split_x else 1], r))
+        k_l = max(1, kk // 2)
+        k_r = kk - k_l
+        mid_i = max(1, min(len(ordered) - 1, round(len(ordered) * k_l / kk)))
+        left_r, right_r = ordered[:mid_i], ordered[mid_i:]
+        if split_x:
+            xm = 0.5 * (pos[left_r[-1]][0] + pos[right_r[0]][0])
+            xm = min(x1 - 0.1 * w, max(x0 + 0.1 * w, xm))
+            return _split(left_r, (x0, y0, xm, y1), k_l, cid_start) + _split(right_r, (xm, y0, x1, y1), k_r, cid_start + k_l)
+        ym = 0.5 * (pos[left_r[-1]][1] + pos[right_r[0]][1])
+        ym = min(y1 - 0.1 * h, max(y0 + 0.1 * h, ym))
+        return _split(left_r, (x0, y0, x1, ym), k_l, cid_start) + _split(right_r, (x0, ym, x1, y1), k_r, cid_start + k_l)
+
+    regions = sorted(_split(all_refs, outline_rect, k, 0), key=lambda r: r.region_id)
+    clusters: list[Cluster] = []
+    assignment: dict[str, int] = {}
+    for reg in regions:
+        area = round(sum(areas[r] for r in reg.refs), 3)
+        clusters.append(Cluster(cluster_id=reg.region_id, refs=list(reg.refs), area_mm2=area))
+        for r in reg.refs:
+            assignment[r] = reg.region_id
+
+    edges = _hyperedge_list(board, [[r] for r in all_refs])
+    labels = [assignment[r] for r in all_refs]
+    cuts = _cut_count(edges, labels)
+    return (
+        PartitionResult(clusters=clusters, assignment=assignment, cut_edges=cuts, backend="spatial_kd"),
+        regions,
+    )

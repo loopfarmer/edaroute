@@ -76,6 +76,7 @@ def main(argv=None) -> int:
     rr.add_argument("--grid-step", type=float, default=None, help="override routing grid pitch in mm (default: auto 0.25/0.5 mm)")
     rr.add_argument("--skip-net", action="append", default=[], help="skip routing this net (repeatable)")
     rr.add_argument("--include-power", action="store_true", help="route multi-pin power/zone rails too instead of skipping them")
+    rr.add_argument("--partition", choices=("spatial", "netlist"), default="spatial", help="region partitioning strategy (default: spatial for placed boards)")
     rr.add_argument("--rounds", type=int, default=5, help="max closed-loop negotiation rounds (default 5)")
     rr.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -96,9 +97,12 @@ def main(argv=None) -> int:
             for net, members in board.nets.items():
                 if regional.is_power_net(net, board.zone_nets, len(members)):
                     skip_nets.add(net)
-        part_res = partition.partition_netlist(board, k_clusters=args.clusters)
-        pos = {p.ref: ((p.box()[0] + p.box()[2]) * 0.5, (p.box()[1] + p.box()[3]) * 0.5) for p in board.parts}
-        regions = partition.floorplan_clusters(part_res, outline, fixed_positions=pos)
+        if args.partition == "spatial":
+            part_res, regions = partition.partition_spatial(board, outline, k_clusters=args.clusters)
+        else:
+            part_res = partition.partition_netlist(board, k_clusters=args.clusters)
+            pos = {p.ref: ((p.box()[0] + p.box()[2]) * 0.5, (p.box()[1] + p.box()[3]) * 0.5) for p in board.parts}
+            regions = partition.floorplan_clusters(part_res, outline, fixed_positions=pos)
         mesh = coarse_route.build_capacity_mesh(regions, layers=len(sig_layers))
         reg_nets = {
             net: [part_res.assignment[r] for r, _ in members if r in part_res.assignment]

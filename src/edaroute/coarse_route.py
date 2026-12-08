@@ -143,7 +143,8 @@ def _astar_region_path(
         for nxt, sid in mesh.adj.get(cur, ()):
             slot = mesh.slots[sid]
             present = 1.0 + p_fac * max(0, slot.occupancy - slot.capacity + 1)
-            step_cost = slot.base_cost * (1.0 + slot.history_cost) * present
+            spread = 0.05 * (slot.occupancy / max(slot.capacity, 1))
+            step_cost = slot.base_cost * (1.0 + slot.history_cost) * present + spread
             ng = g_cost + step_cost
             if ng + 1e-9 < best_g.get(nxt, float("inf")):
                 best_g[nxt] = ng
@@ -223,14 +224,14 @@ def pathfinder_coarse_route(
     crossings: dict[str, list[BoundaryCrossing]] = {}
     for n in ordered_nets:
         cl: list[BoundaryCrossing] = []
-        for idx, sid in enumerate(net_slots[n]):
+        for sid in net_slots[n]:
             slot = mesh.slots[sid]
             k = slot_usage_cursor.get(sid, 0)
             slot_usage_cursor[sid] = k + 1
             frac = (k + 1) / (max(slot.occupancy, 1) + 1)
             xm = round(slot.p0[0] + (slot.p1[0] - slot.p0[0]) * frac, 4)
             ym = round(slot.p0[1] + (slot.p1[1] - slot.p0[1]) * frac, 4)
-            layer = layers_seq[0] if n in rf_s else layers_seq[idx % len(layers_seq)]
+            layer = layers_seq[0] if n in rf_s else layers_seq[k % len(layers_seq)]
             cl.append(BoundaryCrossing(slot_id=sid, region_a=slot.region_a, region_b=slot.region_b, x_mm=xm, y_mm=ym, layer=layer))
         if cl:
             crossings[n] = cl

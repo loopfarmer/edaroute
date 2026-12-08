@@ -203,6 +203,47 @@ def test_multilayer_mst_and_power_net_skipping_in_region_route(tmp_path: Path, c
     assert "V5P0_LNA" in payload["skipped_nets"]
 
 
+def test_spatial_partition_slot_spreading_and_overhang_routing(tmp_path: Path):
+    pcb = _roadmap_board(tmp_path)
+    board = kicad.read(pcb)
+    part_res, regions = partition.partition_spatial(board, (0.0, 0.0, 80.0, 40.0), k_clusters=4)
+    assert part_res.backend == "spatial_kd"
+    assert len(regions) == 4
+    assert math.isclose(sum(r.area for r in regions), 80.0 * 40.0, rel_tol=1e-4)
+    reg_by_id = {r.region_id: r for r in regions}
+    for pt in board.parts:
+        rid = part_res.assignment[pt.ref]
+        rb = reg_by_id[rid]
+        cx, cy = (pt.box()[0] + pt.box()[2]) * 0.5, (pt.box()[1] + pt.box()[3]) * 0.5
+        assert rb.x0 - 1e-6 <= cx <= rb.x1 + 1e-6
+        assert rb.y0 - 1e-6 <= cy <= rb.y1 + 1e-6
+
+    r0 = partition.RegionBox(0, 0, 0, 20, 20, [])
+    r1 = partition.RegionBox(1, 20, 0, 40, 20, [])
+    mesh = coarse_route.CapacityMesh(regions={0: r0, 1: r1})
+    s0 = coarse_route.BoundarySlot("S0", 0, 1, (20, 0), (20, 10), capacity=4, base_cost=1.0)
+    s1 = coarse_route.BoundarySlot("S1", 0, 1, (20, 10), (20, 20), capacity=4, base_cost=1.0)
+    mesh.slots = {"S0": s0, "S1": s1}
+    mesh.adj = {0: [(1, "S0"), (1, "S1")], 1: [(0, "S0"), (0, "S1")]}
+    nets = {f"N{i}": [0, 1] for i in range(4)}
+    cr = coarse_route.pathfinder_coarse_route(mesh, nets, signal_layers=("F.Cu", "In1.Cu", "B.Cu"))
+    assert cr.converged is True
+    assert {cl[0].slot_id for cl in cr.crossings.values()} == {"S0", "S1"}
+    assert len({cl[0].layer for cl in cr.crossings.values()}) >= 2
+
+    assert regional.is_power_net("AVDD_1V9", pin_count=4) is True
+    overhang_reg = partition.RegionBox(0, 10.0, 10.0, 20.0, 20.0, [])
+    ok, segs, failed = regional._grid_route_region(
+        overhang_reg,
+        {
+            "A": [(8.0, 12.0, "F.Cu"), (22.0, 18.0, "F.Cu")],
+            "B": [(8.0, 13.0, "F.Cu"), (22.0, 17.0, "F.Cu")],
+        },
+        signal_layers=("F.Cu", "B.Cu"),
+    )
+    assert ok is True and failed == [] and len(segs) >= 2
+
+
 def test_cypress_small1_bookshelf_score_present():
     aux = bench.CYPRESS / "benchmarks" / "small-1" / "small-1.aux"
     if not aux.exists():

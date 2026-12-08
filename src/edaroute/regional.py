@@ -14,7 +14,10 @@ from .coarse_route import CapacityMesh, CoarseRouteResult, pathfinder_coarse_rou
 from .partition import RegionBox
 
 _GROUND_RE = re.compile(r"^(A?GND|DGND|PGND|CGND|AGND\d*|DGND\d*)$", re.IGNORECASE)
-_POWER_RE = re.compile(r"^(P\d+V\d*|V\d+P\d*|V\d+_|VCC|VDD|VBAT|12V|5V|3V3|VBUS|VADJ)", re.IGNORECASE)
+_POWER_RE = re.compile(
+    r"^(P\d+V\d*|V\d+P\d*|V\d+_|A?VDD|D?VDD|IOVDD|PVDD|A?VCC|D?VCC|VCC|VDD|VBAT|12V|5V|3V3|VBUS|VADJ)",
+    re.IGNORECASE,
+)
 
 
 def is_power_net(net: str, zone_nets: set[str] | frozenset[str] = frozenset(), pin_count: int = 0) -> bool:
@@ -94,9 +97,26 @@ def _grid_route_region(
     n_layers = max(2, len(layers))
     layer_idx = {lyr: i for i, lyr in enumerate(layers)}
 
+    all_pts = [(x, y) for pts in net_terminals.values() for x, y, _ in pts]
+    gx0, gy0, gx1, gy1 = region.x0, region.y0, region.x1, region.y1
+    if all_pts:
+        min_px = min(x for x, _ in all_pts)
+        max_px = max(x for x, _ in all_pts)
+        min_py = min(y for _, y in all_pts)
+        max_py = max(y for _, y in all_pts)
+        if min_px < gx0:
+            gx0 = min_px - 1.0
+        if max_px > gx1:
+            gx1 = max_px + 1.0
+        if min_py < gy0:
+            gy0 = min_py - 1.0
+        if max_py > gy1:
+            gy1 = max_py + 1.0
+    gw = max(0.5, gx1 - gx0)
+    gh = max(0.5, gy1 - gy0)
+
     if grid_step_mm is None:
         step_mm = 0.5
-        all_pts = [(x, y) for pts in net_terminals.values() for x, y, _ in pts]
         min_d = math.inf
         for i in range(min(len(all_pts), 80)):
             ax, ay = all_pts[i]
@@ -105,25 +125,25 @@ def _grid_route_region(
                 if d > 1e-4 and d < min_d:
                     min_d = d
         if min_d < 0.7:
-            fine_cells = (round(region.width / 0.25) + 1) * (round(region.height / 0.25) + 1) * n_layers
+            fine_cells = (round(gw / 0.25) + 1) * (round(gh / 0.25) + 1) * n_layers
             if fine_cells <= 250_000:
                 step_mm = 0.25
     else:
         step_mm = max(0.1, float(grid_step_mm))
 
-    nx = max(2, round(region.width / step_mm) + 1)
-    ny = max(2, round(region.height / step_mm) + 1)
+    nx = max(2, round(gw / step_mm) + 1)
+    ny = max(2, round(gh / step_mm) + 1)
     occupied: set[tuple[int, int, int]] = set()
     segments: list[RoutedSegment] = []
     failed: list[str] = []
 
     def to_cell(x: float, y: float) -> tuple[int, int]:
-        ix = min(nx - 1, max(0, round((x - region.x0) / step_mm)))
-        iy = min(ny - 1, max(0, round((y - region.y0) / step_mm)))
+        ix = min(nx - 1, max(0, round((x - gx0) / step_mm)))
+        iy = min(ny - 1, max(0, round((y - gy0) / step_mm)))
         return ix, iy
 
     def to_xy(ix: int, iy: int) -> tuple[float, float]:
-        return round(region.x0 + ix * step_mm, 4), round(region.y0 + iy * step_mm, 4)
+        return round(gx0 + ix * step_mm, 4), round(gy0 + iy * step_mm, 4)
 
     def _layer_id(name: str) -> int:
         if name in layer_idx:

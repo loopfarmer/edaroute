@@ -56,6 +56,7 @@ def main(argv=None) -> int:
     rf.add_argument("--dru", type=Path, help="optional KiCad .kicad_dru custom rules file for class-to-class separation")
     rf.add_argument("--lock-rotation", dest="lock_rotation", help="regex of references that may translate but never rotate")
     rf.add_argument("--analytical", action="store_true", help="run continuum force-directed global seed + legalizer before discrete search")
+    rf.add_argument("--no-chains", action="store_true", help="allow running refine on non-RF boards without a chains YAML")
     ipc_p = sub.add_parser("ipc", help="connect to a live KiCad 10/11 IPC instance for selection-scoped scoring and placement")
     ipc_p.add_argument("--socket", help="explicit KiCad api.sock URI (or set KICAD_API_SOCKET)")
     ipc_p.add_argument("--list-sockets", action="store_true", help="list discovered KiCad IPC sockets and exit")
@@ -71,7 +72,10 @@ def main(argv=None) -> int:
     rr = sub.add_parser("region-route", help="partition, floorplan, coarse-route (PathFinder), and parallel-route regions")
     rr.add_argument("board", type=Path)
     rr.add_argument("--clusters", type=int, default=4, help="number of floorplan clusters (default 4)")
-    rr.add_argument("--layers", type=int, default=2, help="signal layers per boundary slot (default 2)")
+    rr.add_argument("--layers", type=int, default=None, help="signal layers per boundary slot (default: board copper layers)")
+    rr.add_argument("--grid-step", type=float, default=None, help="override routing grid pitch in mm (default: auto 0.25/0.5 mm)")
+    rr.add_argument("--skip-net", action="append", default=[], help="skip routing this net (repeatable)")
+    rr.add_argument("--include-power", action="store_true", help="route multi-pin power/zone rails too instead of skipping them")
     rr.add_argument("--rounds", type=int, default=5, help="max closed-loop negotiation rounds (default 5)")
     rr.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -80,16 +84,32 @@ def main(argv=None) -> int:
 
         board = kicad.read(args.board)
         outline = board.outline or (0.0, 0.0, 100.0, 100.0)
+        board_cu = list(board.copper_layers) or ["F.Cu", "B.Cu"]
+        if args.layers is None:
+            sig_layers = board_cu
+        elif args.layers <= len(board_cu):
+            sig_layers = board_cu[:max(1, args.layers)]
+        else:
+            sig_layers = ["F.Cu", *[f"In{i}.Cu" for i in range(1, args.layers - 1)], "B.Cu"] if args.layers > 2 else ["F.Cu", "B.Cu"]
+        skip_nets = set(args.skip_net)
+        if not args.include_power:
+            for net, members in board.nets.items():
+                if regional.is_power_net(net, board.zone_nets, len(members)):
+                    skip_nets.add(net)
         part_res = partition.partition_netlist(board, k_clusters=args.clusters)
         pos = {p.ref: ((p.box()[0] + p.box()[2]) * 0.5, (p.box()[1] + p.box()[3]) * 0.5) for p in board.parts}
         regions = partition.floorplan_clusters(part_res, outline, fixed_positions=pos)
-        mesh = coarse_route.build_capacity_mesh(regions, layers=args.layers)
+        mesh = coarse_route.build_capacity_mesh(regions, layers=len(sig_layers))
         reg_nets = {
             net: [part_res.assignment[r] for r, _ in members if r in part_res.assignment]
             for net, members in board.nets.items()
-            if net.upper() != "GND"
+            if net not in skip_nets and net.upper() != "GND"
         }
-        res = regional.route_regions_parallel(board, mesh, reg_nets, max_negotiation_rounds=args.rounds)
+        res = regional.route_regions_parallel(
+            board, mesh, reg_nets,
+            signal_layers=sig_layers, grid_step_mm=args.grid_step, skip_nets=skip_nets,
+            max_negotiation_rounds=args.rounds,
+        )
         summary = {
             "clusters": len(part_res.clusters),
             "backend": part_res.backend,
@@ -98,6 +118,8 @@ def main(argv=None) -> int:
             "rounds": res.rounds,
             "segments": len(res.segments),
             "failed_nets": res.failed_nets,
+            "signal_layers": sig_layers,
+            "skipped_nets": sorted(skip_nets),
         }
         print(json.dumps(summary, indent=1))
         return 0 if res.converged else 1
@@ -124,7 +146,9 @@ def main(argv=None) -> int:
             return 2
         try:
             refine.use_edaloop(args.edaloop)
-            args.chains = refine.find_chains(args.board, chains_arg)
+            args.chains = refine.find_chains(
+                args.board, chains_arg, optional=bool(args.no_chains or args.profile or args.guidelines),
+            )
         except (refine.EdaloopMissing, FileNotFoundError) as e:
             print(f"edaroute refine: {e}", file=sys.stderr)
             return 2
@@ -134,6 +158,7 @@ def main(argv=None) -> int:
             args.zones, args.edaloop,
             guidelines=args.guidelines, profile=args.profile, lock_rotation=args.lock_rotation,
             analytical_seed=True if args.analytical else None, dru_path=args.dru,
+            allow_no_chains=bool(args.no_chains),
         )
         if args.out:
             Path(str(args.out) + ".refine.json").write_text(json.dumps(r, indent=1, default=str))

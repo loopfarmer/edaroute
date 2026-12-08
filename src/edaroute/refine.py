@@ -86,7 +86,7 @@ def _unpack_move(pose) -> tuple[float, float, int, bool]:
     return float(pose[0]), float(pose[1]), int(pose[2]), False
 
 
-def _init(board_path: str, chains_path: str, critic_cfg: dict | None = None):
+def _init(board_path: str, chains_path: str | None, critic_cfg: dict | None = None):
     from edaloop import placement
     from edaloop.scripts.kicad_pcb import Board, load_chains
     board = Board(board_path)
@@ -95,7 +95,7 @@ def _init(board_path: str, chains_path: str, critic_cfg: dict | None = None):
     _W["by_ref"] = {}
     for p in board.pads:
         _W["by_ref"].setdefault(p.ref, []).append(p)
-    _W["chains"] = load_chains(chains_path)
+    _W["chains"] = load_chains(chains_path) if chains_path else ([], 0.3, {})
     _W["centre"] = {part.ref: _centre(part) for part in kicad.read(board_path).parts}
     chains, width, net_width = _W["chains"]
     _W["session"] = placement.CriticSession(
@@ -624,14 +624,16 @@ def default_chains(board_path: Path) -> Path:
     return Path(board_path).parent / f"chains_{Path(board_path).stem}.yaml"
 
 
-def find_chains(board_path: Path, chains_path: Path | None = None) -> Path:
-    """`chains_path`, or the one beside the board. Raises FileNotFoundError, saying which file it looked for."""
+def find_chains(board_path: Path, chains_path: Path | None = None, *, optional: bool = False) -> Path | None:
+    """`chains_path`, or the one beside the board. Raises FileNotFoundError unless `optional=True` and none is named."""
     if chains_path is not None:
         if not Path(chains_path).is_file():
             raise FileNotFoundError(f"chain spec {chains_path}: no such file")
         return Path(chains_path)
     found = default_chains(board_path)
     if not found.is_file():
+        if optional:
+            return None
         raise FileNotFoundError(f"no chain spec given, and none beside the board ({found}, as edaloop build writes it); "
                                 f"name one: edaroute refine BOARD CHAINS OUT")
     return found
@@ -655,13 +657,14 @@ def refine(
     lock_rotation: str | None = None,
     analytical_seed: bool | None = None,
     dru_path: Path | None = None,
+    allow_no_chains: bool = False,
 ) -> dict:
     """Refine `board_path` with single- or multi-stage mixed-weighting guidelines and write `out_path`."""
     if zones not in ZONE_MODES:
         raise ValueError(f"zone mode {zones!r}: one of {', '.join(ZONE_MODES)}")
     use_edaloop(edaloop)
-    chains_path = find_chains(board_path, chains_path)
-    log(f"chains: {chains_path}")
+    chains_path = find_chains(board_path, chains_path, optional=bool(allow_no_chains or profile or guidelines))
+    log(f"chains: {chains_path or '(none)'}")
     default_dru = dru_path or (board_path.with_suffix(".kicad_dru") if board_path.with_suffix(".kicad_dru").exists() else None)
     gl = guidelines if isinstance(guidelines, guidelines_mod.PlacementGuidelines) else guidelines_mod.load_guidelines(
         guidelines_path=guidelines, profile=profile, chains_path=chains_path, lock_rotation=lock_rotation,
@@ -690,9 +693,9 @@ def refine(
     with ctx.Pool(
         workers or max(1, mp.cpu_count() - 1),
         initializer=_init,
-        initargs=(str(board_path), str(chains_path), critic_cfg),
+        initargs=(str(board_path), str(chains_path) if chains_path else None, critic_cfg),
     ) as pool:
-        _init(str(board_path), str(chains_path), critic_cfg)
+        _init(str(board_path), str(chains_path) if chains_path else None, critic_cfg)
         state: dict = {}
         rf_nets_set = {c[0] for c in _W["chains"][0]}
         rf_parts = {p.ref for n in rf_nets_set for p in _W["board"].net_pads(n)}

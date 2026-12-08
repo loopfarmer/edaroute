@@ -172,6 +172,37 @@ def test_step5_parallel_regions_feedback_loop_and_cli(tmp_path: Path, capsys):
     assert payload["converged"] is True and payload["segments"] >= 1
 
 
+def test_multilayer_mst_and_power_net_skipping_in_region_route(tmp_path: Path, capsys):
+    pcb = tmp_path / "multi.kicad_pcb"
+    pcb.write_text(
+        '(kicad_pcb\n'
+        '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (3 "In3.Cu" signal) (31 "B.Cu" signal))\n'
+        '  (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1)) (fill none) (layer "Edge.Cuts"))\n'
+        '  (net 0 "") (net 1 "SIG_STAR") (net 2 "V5P0_LNA") (net 3 "GND")\n'
+        '  (zone (net 2) (net_name "V5P0_LNA") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 30) (xy 0 30))))\n'
+        '  (footprint "L:P" (at 4 4) (property "Reference" "U1")\n'
+        '    (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "SIG_STAR"))\n'
+        '    (pad "2" smd rect (at 0 1) (size 0.5 0.5) (layers "F.Cu") (net 2 "V5P0_LNA")))\n'
+        '  (footprint "L:P" (at 10 4) (property "Reference" "R1")\n'
+        '    (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "SIG_STAR"))\n'
+        '    (pad "2" smd rect (at 0 1) (size 0.5 0.5) (layers "F.Cu") (net 2 "V5P0_LNA")))\n'
+        '  (footprint "L:P" (at 34 22) (property "Reference" "R2")\n'
+        '    (pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "SIG_STAR"))\n'
+        '    (pad "2" smd rect (at 0 1) (size 0.5 0.5) (layers "F.Cu") (net 2 "V5P0_LNA")))\n'
+        ')\n'
+    )
+    board = kicad.read(pcb)
+    assert board.copper_layers == ["F.Cu", "In2.Cu", "In3.Cu", "B.Cu"]
+    assert "V5P0_LNA" in board.zone_nets
+
+    rc = cli.main(["region-route", str(pcb), "--clusters", "2", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["converged"] is True
+    assert payload["signal_layers"] == ["F.Cu", "In2.Cu", "In3.Cu", "B.Cu"]
+    assert "V5P0_LNA" in payload["skipped_nets"]
+
+
 def test_cypress_small1_bookshelf_score_present():
     aux = bench.CYPRESS / "benchmarks" / "small-1" / "small-1.aux"
     if not aux.exists():

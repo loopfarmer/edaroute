@@ -278,6 +278,12 @@ def test_cli_parses_with_and_without_chains(tmp_path, monkeypatch):
     assert (tmp_path / "c.yaml").read_text() == "chains: []\n"
     (tmp_path / "chains_b.yaml").unlink()
     assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), str(tmp_path / "o.kicad_pcb")]) == 2
+    # --no-chains and --profile allow refining non-RF boards without a chain spec
+    assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), "--no-chains", "-o", str(tmp_path / "o_nc.kicad_pcb")]) == 0
+    assert seen["chains"] is None and seen["out"] == tmp_path / "o_nc.kicad_pcb"
+    assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), "--profile", "miniaturize", "-o", str(tmp_path / "o_prof.kicad_pcb")]) == 0
+    assert seen["chains"] is None and seen["out"] == tmp_path / "o_prof.kicad_pcb"
+    assert refine.find_chains(tmp_path / "b.kicad_pcb", optional=True) is None
     # -o/--output and --chains flags also work alongside positional form.
     assert cli.main(["refine", str(tmp_path / "b.kicad_pcb"), "--chains", str(tmp_path / "c.yaml"), "-o", str(tmp_path / "o2.kicad_pcb")]) == 0
     assert seen["chains"] == tmp_path / "c.yaml" and seen["out"] == tmp_path / "o2.kicad_pcb"

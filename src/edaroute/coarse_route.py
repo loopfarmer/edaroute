@@ -159,6 +159,7 @@ def pathfinder_coarse_route(
     *,
     rf_nets: set[str] | tuple[str, ...] = (),
     hsi_nets: set[str] | tuple[str, ...] = (),
+    signal_layers: tuple[str, ...] | list[str] = ("F.Cu", "B.Cu"),
     max_iters: int = 30,
     h_fac: float = 0.5,
     p_fac_init: float = 0.5,
@@ -217,6 +218,7 @@ def pathfinder_coarse_route(
         p_fac *= float(p_fac_mult)
 
     # Materialize deterministic physical crossing coordinates along each boundary slot
+    layers_seq = list(signal_layers) or ["F.Cu", "B.Cu"]
     slot_usage_cursor: dict[str, int] = {}
     crossings: dict[str, list[BoundaryCrossing]] = {}
     for n in ordered_nets:
@@ -228,7 +230,7 @@ def pathfinder_coarse_route(
             frac = (k + 1) / (max(slot.occupancy, 1) + 1)
             xm = round(slot.p0[0] + (slot.p1[0] - slot.p0[0]) * frac, 4)
             ym = round(slot.p0[1] + (slot.p1[1] - slot.p0[1]) * frac, 4)
-            layer = "F.Cu" if (n in rf_s or idx % 2 == 0) else "B.Cu"
+            layer = layers_seq[0] if n in rf_s else layers_seq[idx % len(layers_seq)]
             cl.append(BoundaryCrossing(slot_id=sid, region_a=slot.region_a, region_b=slot.region_b, x_mm=xm, y_mm=ym, layer=layer))
         if cl:
             crossings[n] = cl

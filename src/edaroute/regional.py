@@ -2,14 +2,55 @@
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 from .coarse_route import CapacityMesh, CoarseRouteResult, pathfinder_coarse_route
 from .partition import RegionBox
+
+_GROUND_RE = re.compile(r"^(A?GND|DGND|PGND|CGND|AGND\d*|DGND\d*)$", re.IGNORECASE)
+_POWER_RE = re.compile(r"^(P\d+V\d*|V\d+P\d*|V\d+_|VCC|VDD|VBAT|12V|5V|3V3|VBUS|VADJ)", re.IGNORECASE)
+
+
+def is_power_net(net: str, zone_nets: set[str] | frozenset[str] = frozenset(), pin_count: int = 0) -> bool:
+    """Return True for ground, zone-poured planes, and multi-pin power distribution rails."""
+    if not net:
+        return True
+    if _GROUND_RE.match(net) or net in zone_nets:
+        return True
+    return bool(pin_count >= 3 and _POWER_RE.match(net))
+
+
+def _mst_edges(terms: list[tuple[float, float, str]]) -> list[tuple[tuple[float, float, str], tuple[float, float, str]]]:
+    """Order terminals along a Euclidean Minimum Spanning Tree so multi-pin nets avoid artificial zigzags."""
+    if len(terms) < 2:
+        return []
+    # Deduplicate identical physical points while preserving distinct layers/coords
+    uniq = list(dict.fromkeys(terms))
+    if len(uniq) < 2:
+        return []
+    inside = {0}
+    out = set(range(1, len(uniq)))
+    edges: list[tuple[tuple[float, float, str], tuple[float, float, str]]] = []
+    while out:
+        best_d = math.inf
+        best_i, best_j = 0, next(iter(out))
+        for i in inside:
+            ax, ay, _ = uniq[i]
+            for j in out:
+                bx, by, _ = uniq[j]
+                d = math.hypot(bx - ax, by - ay)
+                if d < best_d:
+                    best_d, best_i, best_j = d, i, j
+        edges.append((uniq[best_i], uniq[best_j]))
+        inside.add(best_j)
+        out.remove(best_j)
+    return edges
 
 
 @dataclass
@@ -45,35 +86,65 @@ def _grid_route_region(
     region: RegionBox,
     net_terminals: dict[str, list[tuple[float, float, str]]],
     *,
-    grid_step_mm: float = 0.5,
+    grid_step_mm: float | None = None,
+    signal_layers: Sequence[str] = ("F.Cu", "B.Cu"),
 ) -> tuple[bool, list[RoutedSegment], list[str]]:
-    """Built-in 2-layer grid A* regional router connecting terminal sets within `region`."""
-    import itertools
+    """Built-in multi-layer MST grid A* regional router connecting terminal sets within `region`."""
+    layers = list(signal_layers) or ["F.Cu", "B.Cu"]
+    n_layers = max(2, len(layers))
+    layer_idx = {lyr: i for i, lyr in enumerate(layers)}
 
-    nx = max(2, round(region.width / grid_step_mm) + 1)
-    ny = max(2, round(region.height / grid_step_mm) + 1)
+    if grid_step_mm is None:
+        step_mm = 0.5
+        all_pts = [(x, y) for pts in net_terminals.values() for x, y, _ in pts]
+        min_d = math.inf
+        for i in range(min(len(all_pts), 80)):
+            ax, ay = all_pts[i]
+            for j in range(i + 1, min(len(all_pts), 80)):
+                d = math.hypot(all_pts[j][0] - ax, all_pts[j][1] - ay)
+                if d > 1e-4 and d < min_d:
+                    min_d = d
+        if min_d < 0.7:
+            fine_cells = (round(region.width / 0.25) + 1) * (round(region.height / 0.25) + 1) * n_layers
+            if fine_cells <= 250_000:
+                step_mm = 0.25
+    else:
+        step_mm = max(0.1, float(grid_step_mm))
+
+    nx = max(2, round(region.width / step_mm) + 1)
+    ny = max(2, round(region.height / step_mm) + 1)
     occupied: set[tuple[int, int, int]] = set()
     segments: list[RoutedSegment] = []
     failed: list[str] = []
 
     def to_cell(x: float, y: float) -> tuple[int, int]:
-        ix = min(nx - 1, max(0, round((x - region.x0) / grid_step_mm)))
-        iy = min(ny - 1, max(0, round((y - region.y0) / grid_step_mm)))
+        ix = min(nx - 1, max(0, round((x - region.x0) / step_mm)))
+        iy = min(ny - 1, max(0, round((y - region.y0) / step_mm)))
         return ix, iy
 
     def to_xy(ix: int, iy: int) -> tuple[float, float]:
-        return round(region.x0 + ix * grid_step_mm, 4), round(region.y0 + iy * grid_step_mm, 4)
+        return round(region.x0 + ix * step_mm, 4), round(region.y0 + iy * step_mm, 4)
+
+    def _layer_id(name: str) -> int:
+        if name in layer_idx:
+            return layer_idx[name]
+        return len(layers) - 1 if name == "B.Cu" else 0
 
     for net in sorted(net_terminals):
         terms = net_terminals[net]
-        if len(terms) < 2:
+        edges = _mst_edges(terms)
+        if not edges:
             continue
         net_ok = True
-        for (ax, ay, al), (bx, by, bl) in itertools.pairwise(terms):
-            s = (*to_cell(ax, ay), 0 if al == "F.Cu" else 1)
-            g = (*to_cell(bx, by), 0 if bl == "F.Cu" else 1)
+        net_segs: list[RoutedSegment] = []
+        net_cells: set[tuple[int, int, int]] = set()
+        net_term_cells = {(*to_cell(x, y), _layer_id(l)) for x, y, l in terms}
+
+        for (ax, ay, al), (bx, by, bl) in edges:
+            s = (*to_cell(ax, ay), _layer_id(al))
+            g = (*to_cell(bx, by), _layer_id(bl))
             if s[:2] == g[:2]:
-                segments.append(RoutedSegment(net=net, x0=round(ax, 4), y0=round(ay, 4), x1=round(bx, 4), y1=round(by, 4), layer=al))
+                net_segs.append(RoutedSegment(net=net, x0=round(ax, 4), y0=round(ay, 4), x1=round(bx, 4), y1=round(by, 4), layer=al))
                 continue
 
             pq: list[tuple[float, float, tuple[int, int, int]]] = [(0.0, 0.0, s)]
@@ -89,16 +160,18 @@ def _grid_route_region(
                 if gc > best.get(cur, float("inf")) + 1e-9:
                     continue
                 cx, cy, cl = cur
-                nbrs = [
-                    ((cx + dx, cy + dy, cl), math.hypot(dx, dy))
+                nbrs: list[tuple[tuple[int, int, int], float]] = [
+                    ((cx + dx, cy + dy, cl), 1.0)
                     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
                     if 0 <= cx + dx < nx and 0 <= cy + dy < ny
                 ]
-                nbrs.append(((cx, cy, 1 - cl), 3.0))
+                for nl in range(n_layers):
+                    if nl != cl:
+                        nbrs.append(((cx, cy, nl), 3.0))
                 for nxt, step_c in nbrs:
-                    if nxt != g and nxt in occupied:
+                    if nxt != g and nxt not in net_term_cells and nxt in occupied:
                         continue
-                    ng = gc + step_c
+                    ng = gc + (0.2 if nxt in net_cells else step_c)
                     if ng + 1e-9 < best.get(nxt, float("inf")):
                         best[nxt] = ng
                         prev[nxt] = cur
@@ -115,15 +188,18 @@ def _grid_route_region(
                 cur = prev[cur]
                 path.append(cur)
             path.reverse()
-            for node in path[1:-1]:
-                occupied.add(node)
+            net_cells.update(path[1:-1])
             for u, v in itertools.pairwise(path):
                 if u[:2] != v[:2]:
                     ux, uy = to_xy(u[0], u[1])
                     vx, vy = to_xy(v[0], v[1])
-                    segments.append(RoutedSegment(net=net, x0=ux, y0=uy, x1=vx, y1=vy, layer="F.Cu" if u[2] == 0 else "B.Cu"))
+                    lname = layers[u[2]] if u[2] < len(layers) else "B.Cu"
+                    net_segs.append(RoutedSegment(net=net, x0=ux, y0=uy, x1=vx, y1=vy, layer=lname))
 
-        if not net_ok:
+        if net_ok:
+            occupied.update(net_cells)
+            segments.extend(net_segs)
+        else:
             failed.append(net)
 
     return len(failed) == 0, segments, failed
@@ -134,10 +210,14 @@ def route_single_region(
     board: Any,
     coarse_result: CoarseRouteResult,
     *,
+    signal_layers: Sequence[str] = ("F.Cu", "B.Cu"),
+    grid_step_mm: float | None = None,
+    skip_nets: set[str] | tuple[str, ...] | frozenset[str] = (),
     region_hook: Callable[[RegionBox, dict[str, list[tuple[float, float, str]]]], RegionOutcome] | None = None,
 ) -> RegionOutcome:
     """Route all net terminals falling inside `region` plus fixed boundary crossing pins."""
     ref_set = set(region.refs)
+    skip = set(skip_nets)
     net_terminals: dict[str, list[tuple[float, float, str]]] = {}
     slot_refs_by_net: dict[str, list[str]] = {}
 
@@ -145,12 +225,14 @@ def route_single_region(
         if part.ref not in ref_set:
             continue
         for pd in part.pads:
-            if not pd.net or pd.net.upper() == "GND":
+            if not pd.net or _GROUND_RE.match(pd.net) or pd.net in skip:
                 continue
             lyr = "B.Cu" if part.side == "bottom" else "F.Cu"
             net_terminals.setdefault(pd.net, []).append((float(pd.x), float(pd.y), lyr))
 
     for net, clist in coarse_result.crossings.items():
+        if net in skip:
+            continue
         for cr in clist:
             if region.region_id in (cr.region_a, cr.region_b):
                 net_terminals.setdefault(net, []).append((cr.x_mm, cr.y_mm, cr.layer))
@@ -162,7 +244,7 @@ def route_single_region(
             outcome.blocked_slots = sorted({sid for n in outcome.failed_nets for sid in slot_refs_by_net.get(n, ())})
         return outcome
 
-    ok, segs, failed = _grid_route_region(region, net_terminals)
+    ok, segs, failed = _grid_route_region(region, net_terminals, grid_step_mm=grid_step_mm, signal_layers=signal_layers)
     blocked = sorted({sid for n in failed for sid in slot_refs_by_net.get(n, ())})
     return RegionOutcome(region_id=region.region_id, ok=ok, segments=segs, failed_nets=failed, blocked_slots=blocked)
 
@@ -174,25 +256,33 @@ def route_regions_parallel(
     *,
     rf_nets: set[str] | tuple[str, ...] = (),
     hsi_nets: set[str] | tuple[str, ...] = (),
+    signal_layers: Sequence[str] | None = None,
+    grid_step_mm: float | None = None,
+    skip_nets: set[str] | tuple[str, ...] | frozenset[str] = (),
     max_negotiation_rounds: int = 5,
     workers: int | None = None,
     region_hook: Callable[[RegionBox, dict[str, list[tuple[float, float, str]]]], RegionOutcome] | None = None,
 ) -> RegionalRouteResult:
     """Run Steps 4+5 in closed loop: coarse route -> parallel regions -> raise blocked slot prices."""
+    layers = list(signal_layers or getattr(board, "copper_layers", None) or ("F.Cu", "B.Cu"))
+    skip = set(skip_nets)
+    active_nets = {n: regs for n, regs in region_nets.items() if n not in skip and not _GROUND_RE.match(n)}
     regions = [mesh.regions[rid] for rid in sorted(mesh.regions)]
     rounds_run = 0
-    latest_coarse = pathfinder_coarse_route(mesh, region_nets, rf_nets=rf_nets, hsi_nets=hsi_nets)
+    latest_coarse = pathfinder_coarse_route(mesh, active_nets, rf_nets=rf_nets, hsi_nets=hsi_nets, signal_layers=layers)
     outcomes: list[RegionOutcome] = []
 
     for rnd in range(1, max(1, int(max_negotiation_rounds)) + 1):
         rounds_run = rnd
         if rnd > 1:
-            latest_coarse = pathfinder_coarse_route(mesh, region_nets, rf_nets=rf_nets, hsi_nets=hsi_nets)
+            latest_coarse = pathfinder_coarse_route(mesh, active_nets, rf_nets=rf_nets, hsi_nets=hsi_nets, signal_layers=layers)
 
         with ThreadPoolExecutor(max_workers=workers or min(8, max(1, len(regions)))) as ex:
             outcomes = list(
                 ex.map(
-                    lambda reg, cr=latest_coarse: route_single_region(reg, board, cr, region_hook=region_hook),
+                    lambda reg, cr=latest_coarse: route_single_region(
+                        reg, board, cr, signal_layers=layers, grid_step_mm=grid_step_mm, skip_nets=skip, region_hook=region_hook,
+                    ),
                     regions,
                 )
             )

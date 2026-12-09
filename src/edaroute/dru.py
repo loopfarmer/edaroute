@@ -43,6 +43,8 @@ class CourtyardOverride:
 class CustomRuleSet:
     class_clearances: list[ClassClearance] = field(default_factory=list)
     courtyard_overrides: list[CourtyardOverride] = field(default_factory=list)
+    edge_clearance_mm: float | None = None
+    hole_clearance_mm: float | None = None
 
 
 def parse_dru(source: str | Path) -> CustomRuleSet:
@@ -85,6 +87,10 @@ def parse_dru(source: str | Path) -> CustomRuleSet:
                         min_mm = None
             if min_mm is None:
                 continue
+            if ctype == "edge_clearance" and not _SINGLE_NC.search(cond):
+                out.edge_clearance_mm = max(out.edge_clearance_mm or 0.0, min_mm)
+            elif ctype == "hole_clearance" and not _SINGLE_NC.search(cond):
+                out.hole_clearance_mm = max(out.hole_clearance_mm or 0.0, min_mm)
             if ctype in ("clearance", "edge_clearance", "hole_clearance"):
                 ma, mb = _NETCLASS_A.search(cond), _NETCLASS_B.search(cond)
                 if ma and mb:

@@ -195,9 +195,10 @@ class Layout:
                     if other != ref and self.side_of(other, moves) == side:
                         cand_refs.add(other)
         n = 0
+        gap = float(self.guidelines.body_clearance_mm) if self.guidelines else 0.0
         for other in cand_refs:
             b = self.box(other, moves)
-            if min(a[2], b[2]) - max(a[0], b[0]) > 1e-6 and min(a[3], b[3]) - max(a[1], b[1]) > 1e-6:
+            if min(a[2], b[2]) - max(a[0], b[0]) > -gap + 1e-6 and min(a[3], b[3]) - max(a[1], b[1]) > -gap + 1e-6:
                 n += 1
         return n
 
@@ -206,7 +207,13 @@ class Layout:
             return True
         x0, y0, x1, y1 = self.box(ref, moves)
         ox0, oy0, ox1, oy1 = self.outline
-        return x0 >= ox0 and y0 >= oy0 and x1 <= ox1 and y1 <= oy1
+        margin = float(self.guidelines.edge_clearance_mm) if self.guidelines else 0.0
+        if margin > 0.0:
+            # Exempt edge connectors that intentionally sit within margin of Edge.Cuts in their home placement.
+            hx0, hy0, hx1, hy1 = self.home[ref]
+            if min(hx0 - ox0, hy0 - oy0, ox1 - hx1, oy1 - hy1) < margin - 1e-6:
+                margin = 0.0
+        return x0 >= ox0 + margin and y0 >= oy0 + margin and x1 <= ox1 - margin and y1 <= oy1 - margin
 
     def moat_ok(self, ref: str, moves: dict) -> bool:
         if not self.guidelines or not self.guidelines.moat_barriers:
@@ -668,7 +675,7 @@ def refine(
     default_dru = dru_path or (board_path.with_suffix(".kicad_dru") if board_path.with_suffix(".kicad_dru").exists() else None)
     gl = guidelines if isinstance(guidelines, guidelines_mod.PlacementGuidelines) else guidelines_mod.load_guidelines(
         guidelines_path=guidelines, profile=profile, chains_path=chains_path, lock_rotation=lock_rotation,
-        dru_path=default_dru,
+        dru_path=default_dru, edaloop_path=guidelines_mod.find_edaloop_yaml(board_path),
     )
     board = kicad.read(board_path)
     held = {
@@ -687,6 +694,10 @@ def refine(
         critic_cfg["power_rails"] = gl.power_rails
     if gl.part_watts:
         critic_cfg["part_watts"] = gl.part_watts
+    if gl.proximity:
+        critic_cfg["proximity"] = gl.proximity
+    if gl.moat_barriers:
+        critic_cfg["moats"] = [m.critic_row() for m in gl.moat_barriers]
 
     t0 = time.time()
     ctx = mp.get_context("fork")
@@ -874,6 +885,7 @@ def parallel_tempering_refine(
     board = kicad.read(board_path)
     gl = guidelines if isinstance(guidelines, guidelines_mod.PlacementGuidelines) else guidelines_mod.load_guidelines(
         guidelines_path=guidelines, profile=profile, chains_path=chains_path,
+        edaloop_path=guidelines_mod.find_edaloop_yaml(board_path),
     )
     held = {
         p.ref for p in board.parts

@@ -85,12 +85,106 @@ class RegionalRouteResult:
     coarse: CoarseRouteResult
 
 
+def bus_of(net: str, buses: dict[str, Sequence[str]] | None) -> str | None:
+    """The bus a net belongs to: `buses` maps a bus name to net names or shell patterns."""
+    import fnmatch
+    for name, pats in (buses or {}).items():
+        if any(net == p or fnmatch.fnmatchcase(net, p) for p in pats):
+            return name
+    return None
+
+
+def net_order(nets, buses: dict[str, Sequence[str]] | None = None) -> list[str]:
+    """Routing order: each bus's members together and first (bus name, then net), then every other net by name.
+
+    A bus routed together, before the free nets take the channels, comes out side by side and with similar lengths;
+    routed in name order among everything else, its lines are scattered round whatever got there first."""
+    keyed = [((0, bus_of(n, buses), n) if bus_of(n, buses) else (1, "", n)) for n in nets]
+    return [k[2] for k in sorted(keyed)]
+
+
+def merge_collinear(segments: list[RoutedSegment], eps: float = 1e-6) -> list[RoutedSegment]:
+    """Join a net's runs of collinear grid steps into single segments, and drop zero-length and repeated ones.
+
+    The grid router writes one segment per grid step. Two segments are joined only where they meet end to end at a point
+    no other segment of the same net and layer touches (a corner or T-junction stays a vertex), so connectivity is kept."""
+    from collections import defaultdict
+
+    def key(x: float, y: float) -> tuple[float, float]:
+        return (round(x, 4), round(y, 4))
+
+    groups: dict[tuple[str, str], list[tuple[tuple, tuple]]] = defaultdict(list)
+    order: list[tuple[str, str]] = []
+    for sg in segments:
+        a, b = key(sg.x0, sg.y0), key(sg.x1, sg.y1)
+        if math.dist(a, b) <= eps:
+            continue
+        g = (sg.net, sg.layer)
+        if g not in groups:
+            order.append(g)
+        e = (a, b) if a <= b else (b, a)
+        if e not in groups[g]:
+            groups[g].append(e)
+    out: list[RoutedSegment] = []
+    for net, layer in order:
+        edges = groups[(net, layer)]
+        adj: dict[tuple, list[int]] = defaultdict(list)
+        for i, (a, b) in enumerate(edges):
+            adj[a].append(i)
+            adj[b].append(i)
+
+        def direction(a, b):
+            d = math.dist(a, b)
+            return ((b[0] - a[0]) / d, (b[1] - a[1]) / d)
+
+        used = [False] * len(edges)
+        for i in range(len(edges)):
+            if used[i]:
+                continue
+            used[i] = True
+            a, b = edges[i]
+            u = direction(a, b)
+            # extend from each end while the joint has exactly two segments and the next one runs the same way
+            for end in (0, 1):
+                while True:
+                    p = b if end else a
+                    nxt = [j for j in adj[p] if not used[j]]
+                    if len(adj[p]) != 2 or len(nxt) != 1:
+                        break
+                    j = nxt[0]
+                    q = edges[j][1] if edges[j][0] == p else edges[j][0]
+                    v = direction(p, q)
+                    if abs(u[0] * v[1] - u[1] * v[0]) > 1e-6 or (u[0] * v[0] + u[1] * v[1]) * (1 if end else -1) <= 0:
+                        break
+                    used[j] = True
+                    if end:
+                        b = q
+                    else:
+                        a = q
+            out.append(RoutedSegment(net=net, x0=a[0], y0=a[1], x1=b[0], y1=b[1], layer=layer))
+    return out
+
+
+def bus_lengths(segments: list[RoutedSegment], buses: dict[str, Sequence[str]]) -> dict[str, dict]:
+    """Routed length of each bus member and the bus's spread (longest minus shortest), in mm: the skew to tune out."""
+    lengths: dict[str, float] = {}
+    for sg in segments:
+        lengths[sg.net] = lengths.get(sg.net, 0.0) + math.hypot(sg.x1 - sg.x0, sg.y1 - sg.y0)
+    out: dict[str, dict] = {}
+    for name, pats in buses.items():
+        members = {n: round(v, 3) for n, v in lengths.items() if bus_of(n, {name: pats})}
+        if members:
+            out[name] = {"lengths_mm": members, "spread_mm": round(max(members.values()) - min(members.values()), 3)}
+    return out
+
+
 def _grid_route_region(
     region: RegionBox,
     net_terminals: dict[str, list[tuple[float, float, str]]],
     *,
     grid_step_mm: float | None = None,
     signal_layers: Sequence[str] = ("F.Cu", "B.Cu"),
+    buses: dict[str, Sequence[str]] | None = None,
 ) -> tuple[bool, list[RoutedSegment], list[str]]:
     """Built-in multi-layer MST grid A* regional router connecting terminal sets within `region`."""
     layers = list(signal_layers) or ["F.Cu", "B.Cu"]
@@ -150,8 +244,9 @@ def _grid_route_region(
             return layer_idx[name]
         return len(layers) - 1 if name == "B.Cu" else 0
 
-    for net in sorted(net_terminals):
+    for net in net_order(net_terminals, buses):
         terms = net_terminals[net]
+        via_cost = 6.0 if bus_of(net, buses) else 3.0     # a bus keeps to one layer where it can, so its lines match
         edges = _mst_edges(terms)
         if not edges:
             continue
@@ -187,7 +282,7 @@ def _grid_route_region(
                 ]
                 for nl in range(n_layers):
                     if nl != cl:
-                        nbrs.append(((cx, cy, nl), 3.0))
+                        nbrs.append(((cx, cy, nl), via_cost))
                 for nxt, step_c in nbrs:
                     if nxt != g and nxt not in net_term_cells and nxt in occupied:
                         continue
@@ -222,7 +317,7 @@ def _grid_route_region(
         else:
             failed.append(net)
 
-    return len(failed) == 0, segments, failed
+    return len(failed) == 0, merge_collinear(segments), failed
 
 
 def route_single_region(
@@ -234,8 +329,29 @@ def route_single_region(
     grid_step_mm: float | None = None,
     skip_nets: set[str] | tuple[str, ...] | frozenset[str] = (),
     region_hook: Callable[[RegionBox, dict[str, list[tuple[float, float, str]]]], RegionOutcome] | None = None,
+    buses: dict[str, Sequence[str]] | None = None,
 ) -> RegionOutcome:
     """Route all net terminals falling inside `region` plus fixed boundary crossing pins."""
+    net_terminals, slot_refs_by_net = region_terminals(region, board, coarse_result, skip_nets)
+
+    if region_hook is not None:
+        outcome = region_hook(region, net_terminals)
+        if not outcome.ok and not outcome.blocked_slots:
+            outcome.blocked_slots = sorted({sid for n in outcome.failed_nets for sid in slot_refs_by_net.get(n, ())})
+        return outcome
+
+    ok, segs, failed = _grid_route_region(region, net_terminals, grid_step_mm=grid_step_mm, signal_layers=signal_layers, buses=buses)
+    blocked = sorted({sid for n in failed for sid in slot_refs_by_net.get(n, ())})
+    return RegionOutcome(region_id=region.region_id, ok=ok, segments=segs, failed_nets=failed, blocked_slots=blocked)
+
+
+def region_terminals(
+    region: RegionBox,
+    board: Any,
+    coarse_result: CoarseRouteResult,
+    skip_nets: set[str] | tuple[str, ...] | frozenset[str] = (),
+) -> tuple[dict[str, list[tuple[float, float, str]]], dict[str, list[str]]]:
+    """The terminals a region must connect: its parts' pads, plus the boundary crossings the coarse route fixed."""
     ref_set = set(region.refs)
     skip = set(skip_nets)
     net_terminals: dict[str, list[tuple[float, float, str]]] = {}
@@ -257,16 +373,7 @@ def route_single_region(
             if region.region_id in (cr.region_a, cr.region_b):
                 net_terminals.setdefault(net, []).append((cr.x_mm, cr.y_mm, cr.layer))
                 slot_refs_by_net.setdefault(net, []).append(cr.slot_id)
-
-    if region_hook is not None:
-        outcome = region_hook(region, net_terminals)
-        if not outcome.ok and not outcome.blocked_slots:
-            outcome.blocked_slots = sorted({sid for n in outcome.failed_nets for sid in slot_refs_by_net.get(n, ())})
-        return outcome
-
-    ok, segs, failed = _grid_route_region(region, net_terminals, grid_step_mm=grid_step_mm, signal_layers=signal_layers)
-    blocked = sorted({sid for n in failed for sid in slot_refs_by_net.get(n, ())})
-    return RegionOutcome(region_id=region.region_id, ok=ok, segments=segs, failed_nets=failed, blocked_slots=blocked)
+    return net_terminals, slot_refs_by_net
 
 
 def route_regions_parallel(
@@ -282,6 +389,7 @@ def route_regions_parallel(
     max_negotiation_rounds: int = 5,
     workers: int | None = None,
     region_hook: Callable[[RegionBox, dict[str, list[tuple[float, float, str]]]], RegionOutcome] | None = None,
+    buses: dict[str, Sequence[str]] | None = None,
 ) -> RegionalRouteResult:
     """Run Steps 4+5 in closed loop: coarse route -> parallel regions -> raise blocked slot prices."""
     layers = list(signal_layers or getattr(board, "copper_layers", None) or ("F.Cu", "B.Cu"))
@@ -302,6 +410,7 @@ def route_regions_parallel(
                 ex.map(
                     lambda reg, cr=latest_coarse: route_single_region(
                         reg, board, cr, signal_layers=layers, grid_step_mm=grid_step_mm, skip_nets=skip, region_hook=region_hook,
+                        buses=buses,
                     ),
                     regions,
                 )

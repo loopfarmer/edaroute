@@ -13,6 +13,10 @@ class MoatBarrier:
     name: str
     rect: tuple[float, float, float, float]   # (x0, y0, x1, y1) in mm
     allowed_refs: tuple[str, ...] = ()
+    side_a: tuple[str, ...] = ()               # the nets that belong inside (edaloop isolation side_a), for the critic
+
+    def critic_row(self) -> dict:
+        return {"name": self.name, "rect": list(self.rect), "allowed_refs": list(self.allowed_refs), "side_a": list(self.side_a)}
 
     def is_allowed(self, ref: str) -> bool:
         return any(re.search(pat, ref) for pat in self.allowed_refs)
@@ -66,7 +70,10 @@ class PlacementGuidelines:
     power_rails: list[dict] = field(default_factory=list)
     part_watts: dict[str, float] = field(default_factory=dict)
     hsi_pairs: list[dict] = field(default_factory=list)
+    proximity: list[dict] = field(default_factory=list)   # [{a, b, max_mm, name}]: parts that must sit close (PHY and magnetics)
     analytical_seed: bool = False
+    edge_clearance_mm: float = 0.0
+    body_clearance_mm: float = 0.0
 
     def rotation_locked(self, ref: str) -> bool:
         return any(re.search(pat, ref) for pat in self.locked_rotation) or any(
@@ -304,7 +311,8 @@ def _parse_moats(raw: list[dict] | None) -> list[MoatBarrier]:
         if len(r) != 4:
             raise ValueError(f"moat_barriers[{i}].rect must be [x0, y0, x1, y1]")
         allowed = tuple(str(x) for x in (item.get("allowed_refs") or ()))
-        out.append(MoatBarrier(str(item.get("name") or f"moat_{i}"), (min(r[0], r[2]), min(r[1], r[3]), max(r[0], r[2]), max(r[1], r[3])), allowed))
+        out.append(MoatBarrier(str(item.get("name") or f"moat_{i}"), (min(r[0], r[2]), min(r[1], r[3]), max(r[0], r[2]), max(r[1], r[3])), allowed,
+                               tuple(str(x) for x in (item.get("side_a") or ()))))
     return out
 
 
@@ -329,6 +337,31 @@ def _parse_stages(raw: list[dict] | None) -> list[PlacementStage]:
     return stages
 
 
+def moats_from_isolation(isolation: dict | None) -> list[MoatBarrier]:
+    """MoatBarriers from edaloop's `isolation:` section: each barrier with a `rect` is a corridor, its `allowed_refs` the parts
+    that may sit in it. edaloop's `isolation` check measures the copper gap; this keeps placement out of the corridor, so both
+    tools read one statement of the barrier."""
+    out = []
+    for i, bar in enumerate((isolation or {}).get("barriers") or ()):
+        if not isinstance(bar, dict) or not bar.get("rect"):
+            continue
+        out += _parse_moats([{"name": bar.get("name") or f"isolation_{i}", "rect": bar["rect"],
+                              "allowed_refs": bar.get("allowed_refs") or (), "side_a": bar.get("side_a") or ()}])
+    return out
+
+
+def find_edaloop_yaml(board_path: Path, levels: int = 3) -> Path | None:
+    """The `edaloop.yaml` beside the board or in one of the few folders above it, so placement sees edaloop's barriers."""
+    d = Path(board_path).resolve().parent
+    for _ in range(levels + 1):
+        if (d / "edaloop.yaml").is_file():
+            return d / "edaloop.yaml"
+        if d.parent == d:
+            break
+        d = d.parent
+    return None
+
+
 def _load_yaml_dict(path: Path) -> dict[str, Any]:
     import yaml
     doc = yaml.safe_load(Path(path).read_text())
@@ -341,8 +374,13 @@ def load_guidelines(
     chains_path: Path | None = None,
     lock_rotation: str | None = None,
     dru_path: Path | None = None,
+    edaloop_path: Path | None = None,
 ) -> PlacementGuidelines:
-    """Load multi-stage guidelines and constraints from YAML, embedded chain metadata, or `.kicad_dru`."""
+    """Load multi-stage guidelines and constraints from YAML, embedded chain metadata, or `.kicad_dru`.
+
+    `edaloop_path` (an `edaloop.yaml`) adds its `isolation` barriers as moat corridors, as does an `isolation` key in
+    the guidelines themselves.
+    """
     from . import dru as dru_mod
 
     merged: dict[str, Any] = {}
@@ -351,7 +389,7 @@ def load_guidelines(
         for sec in ("placement", "guidelines"):
             if isinstance(cdoc.get(sec), dict):
                 merged.update(cdoc[sec])
-        for k in ("locked_rotation", "fixed", "moat_barriers", "height_keepouts", "bend_zones", "part_heights_mm", "rigid_clusters", "power_rails", "part_watts", "hsi_pairs"):
+        for k in ("locked_rotation", "fixed", "moat_barriers", "height_keepouts", "bend_zones", "part_heights_mm", "rigid_clusters", "power_rails", "part_watts", "hsi_pairs", "proximity", "isolation"):
             if k in cdoc and cdoc[k] is not None:
                 merged[k] = cdoc[k]
         if cdoc.get("guidelines") and not isinstance(cdoc.get("guidelines"), dict):
@@ -366,7 +404,7 @@ def load_guidelines(
         merged.update({k: v for k, v in gdoc.items() if k != "placement"})
 
     raw_stages = merged.get("stages")
-    has_mixed_meta = any(merged.get(k) for k in ("power_rails", "part_watts", "hsi_pairs", "moat_barriers", "rigid_clusters", "guidelines"))
+    has_mixed_meta = any(merged.get(k) for k in ("power_rails", "part_watts", "hsi_pairs", "moat_barriers", "rigid_clusters", "guidelines", "isolation", "proximity"))
     chosen_profile = profile or merged.get("profile") or ("rf_hsi_power_default" if (has_mixed_meta and not raw_stages) else "single_stage")
     stages = _parse_stages(raw_stages) if raw_stages else build_profile(chosen_profile)
 
@@ -395,18 +433,25 @@ def load_guidelines(
         if isinstance(b, dict) for r in [b.get("rect") or b.get("bounds") or ()] if len(r) == 4
     ]
     dru_rules = []
+    dru_edge_mm = None
     if dru_path is not None and Path(dru_path).is_file():
         rs = dru_mod.parse_dru(Path(dru_path))
         dru_rules.extend({"class_a": r.class_a, "class_b": r.class_b, "clearance_mm": r.clearance_mm} for r in rs.class_clearances)
+        dru_edge_mm = rs.edge_clearance_mm
     elif merged.get("dru_clearances"):
         dru_rules.extend(list(merged.get("dru_clearances") or ()))
+
+    edge_clr = float(merged["edge_clearance_mm"]) if merged.get("edge_clearance_mm") is not None else float(dru_edge_mm or 0.0)
+    body_clr = float(merged.get("body_clearance_mm", 0.0) or 0.0)
 
     return PlacementGuidelines(
         profile=chosen_profile,
         stages=stages,
         locked_rotation=locked_rot,
         fixed=fixed,
-        moat_barriers=_parse_moats(merged.get("moat_barriers")),
+        moat_barriers=_parse_moats(merged.get("moat_barriers")) + moats_from_isolation(
+            merged.get("isolation") or (_load_yaml_dict(Path(edaloop_path)).get("isolation")
+                                        if edaloop_path is not None and Path(edaloop_path).is_file() else None)),
         height_keepouts=height_kos,
         bend_zones=bend_zones,
         dru_clearances=dru_rules,
@@ -415,5 +460,8 @@ def load_guidelines(
         power_rails=list(merged.get("power_rails") or ()),
         part_watts={str(k): float(v) for k, v in (merged.get("part_watts") or {}).items()},
         hsi_pairs=list(merged.get("hsi_pairs") or ()),
+        proximity=list(merged.get("proximity") or ()),
         analytical_seed=bool(merged.get("analytical_seed", chosen_profile == "analytical_mixed")),
+        edge_clearance_mm=edge_clr,
+        body_clearance_mm=body_clr,
     )

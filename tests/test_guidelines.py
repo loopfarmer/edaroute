@@ -150,3 +150,41 @@ def test_analytical_global_place_legalize_and_refine_seed(tmp_path):
     assert r["analytical_seed"]["ran"] is True
     assert out.is_file()
 
+
+def test_dru_edge_clearance_and_body_clearance_enforcement(tmp_path):
+    bp = tmp_path / "edge.kicad_pcb"
+    bp.write_text(BOARD)
+    dru_p = tmp_path / "edge.kicad_dru"
+    dru_p.write_text('(version 1)\n(rule "Edge" (constraint edge_clearance (min 0.5mm)) (severity error))\n')
+    gl = guidelines.load_guidelines(guidelines_path={"body_clearance_mm": 0.5}, dru_path=dru_p)
+    assert gl.edge_clearance_mm == pytest.approx(0.5)
+    assert gl.body_clearance_mm == pytest.approx(0.5)
+
+    layout = refine.Layout(kicad.read(bp), {"J1"}, guidelines=gl)
+    before = {r: layout.overlaps(r, {}) for r in layout.parts}
+    # U1 has 2x2mm courtyard (radius 1.0): moving center to x=1.2 leaves 0.2mm to x=0 edge (< 0.5mm edge_clearance_mm) -> illegal!
+    assert not layout.legal(["U1"], {"U1": (1.2, 10.0, 0)}, before)
+    assert layout.legal(["U1"], {"U1": (1.6, 10.0, 0)}, before)
+    # Moving U1 center to x=25.3 beside U2 at x=28.0 (radius 1.5 -> gap = 28.0 - 1.5 - (25.3 + 1.0) = 0.2mm < 0.5mm body_clearance_mm) -> illegal!
+    assert not layout.legal(["U1"], {"U1": (25.3, 10.0, 0)}, before)
+
+
+
+
+def test_moats_come_from_edaloop_isolation_section(tmp_path):
+    iso = {"barriers": [{"name": "ETH", "side_a": ["PRI_*"], "gap_mm": 2.0, "allowed_refs": ["^T1$"], "rect": [44.5, 52, 0, 0]},
+                        {"name": "NORECT", "side_a": ["X"], "gap_mm": 1.0}]}
+    (tmp_path / "edaloop.yaml").write_text(__import__("yaml").safe_dump({"isolation": iso}))
+    g = guidelines.load_guidelines(None, edaloop_path=tmp_path / "edaloop.yaml")
+    (m,) = g.moat_barriers
+    assert m.name == "ETH" and m.rect == (0.0, 0.0, 44.5, 52.0) and m.is_allowed("T1") and not m.is_allowed("T10")
+    g2 = guidelines.load_guidelines({"isolation": iso})
+    assert [x.name for x in g2.moat_barriers] == ["ETH"]
+
+
+def test_find_edaloop_yaml_walks_up_from_the_board(tmp_path):
+    (tmp_path / "edaloop.yaml").write_text("name: t\n")
+    deep = tmp_path / "layout" / "b"
+    deep.mkdir(parents=True)
+    assert guidelines.find_edaloop_yaml(deep / "b.kicad_pcb") == tmp_path / "edaloop.yaml"
+    assert guidelines.find_edaloop_yaml(deep / "b.kicad_pcb", levels=1) is None

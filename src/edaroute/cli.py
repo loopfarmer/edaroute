@@ -78,6 +78,12 @@ def main(argv=None) -> int:
     rr.add_argument("--include-power", action="store_true", help="route multi-pin power/zone rails too instead of skipping them")
     rr.add_argument("--partition", choices=("spatial", "netlist"), default="spatial", help="region partitioning strategy (default: spatial for placed boards)")
     rr.add_argument("--rounds", type=int, default=5, help="max closed-loop negotiation rounds (default 5)")
+    rr.add_argument("--bus", action="append", default=[], metavar="NAME=PAT[,PAT...]",
+                    help="route these nets as a bus: together, first, keeping to one layer; reports each bus's length spread")
+    rr.add_argument("--cache", type=Path, default=None,
+                    help="ECO mode: a folder of routed regions by input hash; regions whose inputs are unchanged are reused")
+    rr.add_argument("--boundaries", type=Path, default=None,
+                    help="ECO mode: region crossings JSON; read if it exists so boundaries stay put, and written after")
     rr.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.cmd == "region-route":
@@ -109,12 +115,32 @@ def main(argv=None) -> int:
             for net, members in board.nets.items()
             if net not in skip_nets and net.upper() != "GND"
         }
-        res = regional.route_regions_parallel(
-            board, mesh, reg_nets,
-            signal_layers=sig_layers, grid_step_mm=args.grid_step, skip_nets=skip_nets,
-            max_negotiation_rounds=args.rounds,
-        )
-        summary = {
+        buses = {}
+        for spec in args.bus:
+            name, _, pats = spec.partition("=")
+            if not name or not pats:
+                raise SystemExit(f"--bus {spec!r}: expected NAME=PATTERN[,PATTERN...]")
+            buses[name] = [x for x in pats.split(",") if x]
+        eco_info = {}
+        if args.cache is not None:
+            from . import eco
+            bounds = eco.load_boundaries(args.boundaries) if args.boundaries and args.boundaries.is_file() else None
+            res = eco.route_regions_eco(board, mesh, reg_nets, eco.RegionCache(args.cache), boundaries=bounds,
+                                        signal_layers=sig_layers, grid_step_mm=args.grid_step, skip_nets=skip_nets,
+                                        buses=buses or None)
+            if args.boundaries:
+                eco.save_boundaries(res.coarse, args.boundaries)
+            res.rounds = 1
+            eco_info = {"cache_hits": res.hits, "regions_routed": res.routed, "stale_nets": res.stale_nets}
+        else:
+            res = regional.route_regions_parallel(
+                board, mesh, reg_nets,
+                signal_layers=sig_layers, grid_step_mm=args.grid_step, skip_nets=skip_nets,
+                max_negotiation_rounds=args.rounds, buses=buses or None,
+            )
+        if buses:
+            eco_info["buses"] = regional.bus_lengths(res.segments, buses)
+        summary = {**eco_info,
             "clusters": len(part_res.clusters),
             "backend": part_res.backend,
             "cut_edges": part_res.cut_edges,
